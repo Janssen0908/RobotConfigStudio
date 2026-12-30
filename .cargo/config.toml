@@ -1,0 +1,4 @@
+# Keep MSVC temporary files inside this project's writable build directory.
+[env]
+TMP = { value = "target", relative = true, force = true }
+TEMP = { value = "target", relative = true, force = true }

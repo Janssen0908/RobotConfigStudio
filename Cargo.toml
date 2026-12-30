@@ -1,0 +1,19 @@
+[package]
+name = "robot-config-studio"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "ConfigTool"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit = "=1.2.0"
+rfd = "0.15"
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3.0.12"
+
+[profile.dev]
+debug = 0

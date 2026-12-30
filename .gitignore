@@ -1,0 +1,5 @@
+/target/
+/config_file/
+/.vscode/
+*.log
+*.VSIXPackage
