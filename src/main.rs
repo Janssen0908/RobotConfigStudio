@@ -59,6 +59,9 @@ const DEFAULT_LIST_W: f32 = 310.0;
 const MIN_LIST_W: f32 = 200.0;
 const MAX_LIST_W: f32 = 560.0;
 
+const MIN_INSPECTOR_W: f32 = 420.0;
+const SPLIT_CHROME_W: f32 = 25.0;
+
 const DEFAULT_CODE_FONT: f32 = 13.0;
 const MIN_CODE_FONT: f32 = 10.0;
 const MAX_CODE_FONT: f32 = 26.0;
@@ -79,8 +82,26 @@ enum ViewMode {
 struct Selection {
     candidate: usize,
     editor: Option<Entity<EditorState>>,
-    modified: bool,
+    /// True if edited content diverges from the disk template (persists across exports).
+    customized: bool,
+    /// True if there are unexported edits since the last save.
+    dirty: bool,
+    /// True if the source file was locked/deleted during refresh while keeping user edits.
+    source_missing: bool,
     _changes: Option<Subscription>,
+}
+
+impl Selection {
+    fn clean(candidate: usize) -> Self {
+        Self {
+            candidate,
+            editor: None,
+            customized: false,
+            dirty: false,
+            source_missing: false,
+            _changes: None,
+        }
+    }
 }
 
 struct Slot {
@@ -102,6 +123,20 @@ impl Slot {
         }
     }
 
+    fn is_selected_blank(&self, cx: &App) -> bool {
+        let Some(sel) = &self.selected else {
+            return false;
+        };
+        if let Some(editor) = &sel.editor {
+            editor.read(cx).value().trim().is_empty()
+        } else {
+            self.category
+                .candidates
+                .get(sel.candidate)
+                .is_none_or(|c| c.sections.is_empty())
+        }
+    }
+
     fn selected_name(&self) -> Option<&str> {
         let sel = self.selected.as_ref()?;
         self.category
@@ -114,6 +149,7 @@ impl Slot {
 struct Studio {
     root: PathBuf,
     source_files: Vec<PathBuf>,
+    canonical_sources: HashSet<PathBuf>,
     slots: Vec<Slot>,
     active: usize,
     view_mode: ViewMode,
@@ -126,6 +162,8 @@ struct Studio {
     code_font_size: f32,
     last_export_path: Option<PathBuf>,
     force_close: bool,
+    scanning: bool,
+    scan_gen: u64,
 }
 
 impl Default for Studio {
@@ -133,6 +171,7 @@ impl Default for Studio {
         Self {
             root: PathBuf::new(),
             source_files: Vec::new(),
+            canonical_sources: HashSet::new(),
             slots: Vec::new(),
             active: 0,
             view_mode: ViewMode::Sections,
@@ -145,6 +184,8 @@ impl Default for Studio {
             code_font_size: DEFAULT_CODE_FONT,
             last_export_path: None,
             force_close: false,
+            scanning: false,
+            scan_gen: 0,
         }
     }
 }
@@ -225,10 +266,27 @@ impl Studio {
             .with_line_number_font_size(px((self.code_font_size - 1.0).max(MIN_CODE_FONT)))
     }
 
+    fn effective_widths(&self, viewport_w: f32) -> (f32, f32) {
+        let budget =
+            (viewport_w - MIN_INSPECTOR_W - SPLIT_CHROME_W).max(MIN_SIDEBAR_W + MIN_LIST_W);
+        let mut sw = self.sidebar_width.clamp(MIN_SIDEBAR_W, MAX_SIDEBAR_W);
+        let mut lw = self.list_width.clamp(MIN_LIST_W, MAX_LIST_W);
+        let overflow = (sw + lw) - budget;
+        if overflow > 0.0 {
+            let cut_list = overflow.min(lw - MIN_LIST_W);
+            lw -= cut_list;
+            let rem = overflow - cut_list;
+            if rem > 0.0 {
+                sw = (sw - rem).max(MIN_SIDEBAR_W);
+            }
+        }
+        (sw, lw)
+    }
+
     fn has_modifications(&self) -> bool {
         self.slots
             .iter()
-            .any(|s| s.selected.as_ref().is_some_and(|d| d.modified))
+            .any(|s| s.selected.as_ref().is_some_and(|d| d.dirty))
     }
 
     fn confirm_async(
@@ -346,27 +404,52 @@ impl Studio {
     }
 
     fn load(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        match config::scan(&root) {
-            Ok(lib) => {
-                if self.has_modifications() {
-                    self.confirm_async(
-                        "仍有未保存的修改，确定切换配置目录吗？",
-                        Some("切换后当前未保存的编辑将丢失，源模板文件不受影响。"),
-                        "放弃并切换",
-                        window,
-                        cx,
-                        move |this, _, cx| {
-                            this.apply_loaded_library(root, lib, cx);
-                        },
-                    );
-                } else {
-                    self.apply_loaded_library(root, lib, cx);
-                }
-            }
-            Err(err) => {
-                self.alert_async("配置目录无法加载", &err.to_string(), window, cx);
-            }
+        if self.has_modifications() {
+            self.confirm_async(
+                "仍有未保存的修改，确定切换配置目录吗？",
+                Some("切换后当前未保存的编辑将丢失，源模板文件不受影响。"),
+                "放弃并切换",
+                window,
+                cx,
+                move |this, window, cx| {
+                    this.start_load_scan(root, window, cx);
+                },
+            );
+        } else {
+            self.start_load_scan(root, window, cx);
         }
+    }
+
+    fn start_load_scan(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.scan_gen += 1;
+        let generation = self.scan_gen;
+        self.scanning = true;
+        self.status = "正在扫描配置目录...".into();
+        cx.notify();
+
+        let bg_root = root.clone();
+        let scan_task = cx
+            .background_executor()
+            .spawn(async move { config::scan(&bg_root) });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = scan_task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.scan_gen != generation {
+                    return;
+                }
+                this.scanning = false;
+                match result {
+                    Ok(lib) => this.apply_loaded_library(root, lib, cx),
+                    Err(err) => {
+                        this.status = format!("加载失败 · {err}");
+                        this.alert_async("配置目录无法加载", &err.to_string(), window, cx);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn apply_loaded_library(
@@ -377,7 +460,9 @@ impl Studio {
     ) {
         let file_count = lib.source_files.len();
         let module_count = lib.modules.len();
+        let warn_count = lib.warnings.len();
         self.source_files = lib.source_files;
+        self.canonical_sources = lib.canonical_sources;
         self.slots = lib
             .modules
             .into_iter()
@@ -400,30 +485,63 @@ impl Studio {
         self.view_mode = ViewMode::Sections;
         self.preview = None;
         self.reset_default_folds(cx);
-        self.status = if lib.is_modular_dir {
+        let base = if lib.is_modular_dir {
             format!("已加载模块库：{module_count} 个模块目录，共 {file_count} 份部件配置")
         } else {
             format!("已扫描 {file_count} 份 INI，拆分为 {module_count} 个模块分类")
+        };
+        self.status = if warn_count > 0 {
+            format!("{base}（跳过 {warn_count} 个编码异常或无效文件）")
+        } else {
+            base
         };
         cx.notify();
     }
 
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.root.as_os_str().is_empty() {
+        if self.scanning || self.root.as_os_str().is_empty() {
             return;
         }
-        let lib = match config::scan(&self.root) {
-            Ok(lib) => lib,
-            Err(err) => {
-                self.status = format!("刷新失败 · {err}");
-                cx.notify();
-                return;
-            }
-        };
+        self.scan_gen += 1;
+        let generation = self.scan_gen;
+        self.scanning = true;
+        self.status = "正在刷新目录...".into();
+        cx.notify();
 
+        let bg_root = self.root.clone();
+        let scan_task = cx
+            .background_executor()
+            .spawn(async move { config::scan(&bg_root) });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = scan_task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.scan_gen != generation {
+                    return;
+                }
+                this.scanning = false;
+                match result {
+                    Ok(lib) => this.apply_refreshed_library(lib, window, cx),
+                    Err(err) => {
+                        this.status = format!("刷新失败 · {err}");
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn apply_refreshed_library(
+        &mut self,
+        lib: config::Library,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         struct PrevSlot {
+            category_meta: (String, String, bool),
             inspected: Option<PathBuf>,
-            selected: Option<(PathBuf, Selection)>,
+            selected: Option<(config::Candidate, Selection)>,
         }
 
         let active_id = self.slots.get(self.active).map(|s| s.category.id.clone());
@@ -437,11 +555,17 @@ impl Studio {
                 slot.category
                     .candidates
                     .get(sel.candidate)
-                    .map(|c| (c.source_path.clone(), sel))
+                    .cloned()
+                    .map(|cand| (cand, sel))
             });
             prev_map.insert(
                 slot.category.id,
                 PrevSlot {
+                    category_meta: (
+                        slot.category.tag,
+                        slot.category.subtitle,
+                        slot.category.is_core,
+                    ),
                     inspected,
                     selected,
                 },
@@ -449,30 +573,42 @@ impl Studio {
         }
 
         let file_count = lib.source_files.len();
+        let warn_count = lib.warnings.len();
         self.source_files = lib.source_files;
+        self.canonical_sources = lib.canonical_sources;
         let mut dropped_selected = 0usize;
+        let mut preserved_missing = 0usize;
 
         self.slots = lib
             .modules
             .into_iter()
-            .map(|category| {
+            .map(|mut category| {
                 let (inspected_path, selected_info) = match prev_map.remove(&category.id) {
                     Some(prev) => (prev.inspected, prev.selected),
                     None => (None, None),
                 };
 
-                let selected = if let Some((sel_path, mut sel)) = selected_info {
+                let selected = if let Some((old_cand, mut sel)) = selected_info {
                     if let Some(new_idx) = category
                         .candidates
                         .iter()
-                        .position(|c| c.source_path == sel_path)
+                        .position(|c| c.source_path == old_cand.source_path)
                     {
                         sel.candidate = new_idx;
-                        if !sel.modified {
-                            // Drop clean editor cache so disk edits are picked up on next view/export.
+                        sel.source_missing = false;
+                        // Only reload disk text when user has NOT customized this module.
+                        if !sel.customized && !sel.dirty {
                             sel.editor = None;
                             sel._changes = None;
                         }
+                        Some(sel)
+                    } else if sel.customized || sel.dirty {
+                        // Source file is locked/unreadable or deleted: preserve user edits instead of discarding.
+                        let new_idx = category.candidates.len();
+                        category.candidates.push(old_cand);
+                        sel.candidate = new_idx;
+                        sel.source_missing = true;
+                        preserved_missing += 1;
                         Some(sel)
                     } else {
                         dropped_selected += 1;
@@ -495,11 +631,30 @@ impl Studio {
             })
             .collect();
 
-        // Count selections whose entire module category disappeared.
-        dropped_selected += prev_map
-            .values()
-            .filter(|prev| prev.selected.is_some())
-            .count();
+        // Preserve any vanished module category if it still holds user edits.
+        for (id, prev) in prev_map {
+            if let Some((old_cand, mut sel)) = prev.selected {
+                if sel.customized || sel.dirty {
+                    let (tag, subtitle, is_core) = prev.category_meta;
+                    sel.candidate = 0;
+                    sel.source_missing = true;
+                    preserved_missing += 1;
+                    self.slots.push(Slot {
+                        category: config::ModuleCategory {
+                            id,
+                            tag,
+                            subtitle,
+                            is_core,
+                            candidates: vec![old_cand],
+                        },
+                        inspected: Some(0),
+                        selected: Some(sel),
+                    });
+                } else {
+                    dropped_selected += 1;
+                }
+            }
+        }
 
         self.active = active_id
             .and_then(|id| self.slots.iter().position(|s| s.category.id == id))
@@ -524,15 +679,29 @@ impl Studio {
         self.reset_default_folds(cx);
 
         if self.preview.is_some() {
-            self.preview = self.combined(cx).map(|text| make_editor(text, window, cx));
+            if self.empty_selected_modules(cx).is_empty() {
+                self.preview = self.combined(cx).map(|text| make_editor(text, window, cx));
+            } else {
+                self.preview = None;
+            }
         }
 
-        self.status = if dropped_selected > 0 {
-            format!(
-                "已刷新目录（共 {file_count} 份 INI，{dropped_selected} 项已选源已移除并取消选中）"
-            )
-        } else {
+        let mut notes = Vec::new();
+        if preserved_missing > 0 {
+            notes.push(format!(
+                "{preserved_missing} 个源文件暂时不可用，已保留编辑内容"
+            ));
+        }
+        if dropped_selected > 0 {
+            notes.push(format!("{dropped_selected} 项未修改已选源已移除并取消选中"));
+        }
+        if warn_count > 0 {
+            notes.push(format!("跳过 {warn_count} 个异常/被占用文件"));
+        }
+        self.status = if notes.is_empty() {
             format!("已刷新目录，共 {file_count} 份 INI")
+        } else {
+            format!("已刷新目录（共 {file_count} 份 INI；{}）", notes.join("，"))
         };
         cx.notify();
     }
@@ -573,10 +742,10 @@ impl Studio {
             .selected
             .as_ref()
             .is_some_and(|s| s.candidate == cand_idx);
-        let is_modified = slot.selected.as_ref().is_some_and(|s| s.modified);
+        let is_dirty = slot.selected.as_ref().is_some_and(|s| s.dirty);
 
         if already {
-            if is_modified {
+            if is_dirty {
                 self.confirm_async(
                     "取消选用将放弃该模块未保存的修改，是否继续？",
                     Some("如需保留本次修改，可先按 Ctrl+S 导出 robot.ini。"),
@@ -593,7 +762,7 @@ impl Studio {
             return;
         }
 
-        if is_modified {
+        if is_dirty {
             self.confirm_async(
                 "切换选用来源将放弃该模块未保存的修改，是否继续？",
                 Some("如需保留本次修改，可先按 Ctrl+S 导出 robot.ini。"),
@@ -621,12 +790,7 @@ impl Studio {
         if cand_idx >= slot.category.candidates.len() {
             return;
         }
-        slot.selected = Some(Selection {
-            candidate: cand_idx,
-            editor: None,
-            modified: false,
-            _changes: None,
-        });
+        slot.selected = Some(Selection::clean(cand_idx));
         let inspect_changed = slot.inspected != Some(cand_idx);
         slot.inspected = Some(cand_idx);
         if slot_idx == self.active && inspect_changed {
@@ -651,12 +815,12 @@ impl Studio {
 
     fn clear_active_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let active = self.active;
-        let is_modified = self
+        let is_dirty = self
             .slots
             .get(active)
             .and_then(|s| s.selected.as_ref())
-            .is_some_and(|s| s.modified);
-        if is_modified {
+            .is_some_and(|s| s.dirty);
+        if is_dirty {
             self.confirm_async(
                 "取消选用将放弃该模块未保存的修改，是否继续？",
                 Some("如需保留本次修改，可先按 Ctrl+S 导出 robot.ini。"),
@@ -709,12 +873,7 @@ impl Studio {
                 .iter()
                 .position(|c| c.source_path == source_path)
             {
-                slot.selected = Some(Selection {
-                    candidate: pos,
-                    editor: None,
-                    modified: false,
-                    _changes: None,
-                });
+                slot.selected = Some(Selection::clean(pos));
                 slot.inspected = Some(pos);
                 applied += 1;
             } else {
@@ -740,9 +899,9 @@ impl Studio {
             .selected
             .as_ref()
             .is_some_and(|s| s.candidate == cand_idx);
-        let is_modified = slot.selected.as_ref().is_some_and(|s| s.modified);
+        let is_dirty = slot.selected.as_ref().is_some_and(|s| s.dirty);
 
-        if !same_selected && is_modified {
+        if !same_selected && is_dirty {
             self.confirm_async(
                 "编辑当前来源将替换该模块未保存的修改，是否继续？",
                 Some("如需保留此前修改，可先按 Ctrl+S 导出 robot.ini。"),
@@ -778,12 +937,7 @@ impl Studio {
             .as_ref()
             .is_some_and(|s| s.candidate == cand_idx);
         if !same_selected {
-            slot.selected = Some(Selection {
-                candidate: cand_idx,
-                editor: None,
-                modified: false,
-                _changes: None,
-            });
+            slot.selected = Some(Selection::clean(cand_idx));
         }
 
         let needs_editor = slot.selected.as_ref().is_some_and(|s| s.editor.is_none());
@@ -798,7 +952,8 @@ impl Studio {
                         .find(|s| s.category.id == module_id)
                         .and_then(|s| s.selected.as_mut())
                     {
-                        sel.modified = true;
+                        sel.customized = true;
+                        sel.dirty = true;
                     }
                     this.status.clear();
                     cx.notify();
@@ -824,6 +979,9 @@ impl Studio {
         let Some(sel) = slot.selected.as_mut() else {
             return;
         };
+        if sel.source_missing {
+            return;
+        }
         let cand_idx = sel.candidate;
         let text = slot.category.candidates[cand_idx].text();
         let editor = make_editor(text, window, cx);
@@ -835,7 +993,8 @@ impl Studio {
                     .find(|s| s.category.id == module_id)
                     .and_then(|s| s.selected.as_mut())
                 {
-                    sel.modified = true;
+                    sel.customized = true;
+                    sel.dirty = true;
                 }
                 this.status.clear();
                 cx.notify();
@@ -843,9 +1002,22 @@ impl Studio {
         });
         sel.editor = Some(editor);
         sel._changes = Some(sub);
-        sel.modified = false;
+        sel.customized = false;
+        sel.dirty = false;
         self.status = "已还原该模块为源 INI 内容".into();
         cx.notify();
+    }
+
+    fn empty_selected_modules(&self, cx: &App) -> Vec<String> {
+        self.slots
+            .iter()
+            .filter_map(|slot| {
+                let text = slot.selected_text(cx)?;
+                config::parse_sections(&text)
+                    .is_empty()
+                    .then(|| slot.category.id.clone())
+            })
+            .collect()
     }
 
     fn combined(&self, cx: &App) -> Option<String> {
@@ -864,33 +1036,62 @@ impl Studio {
         (!merged.trim().is_empty()).then_some(merged)
     }
 
+    fn validate_and_combine(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        if self.selected_count() == 0 {
+            self.status = "请先选用至少一个模块".into();
+            cx.notify();
+            return None;
+        }
+        let empty = self.empty_selected_modules(cx);
+        if !empty.is_empty() {
+            let names = empty.join("、");
+            let msg = format!("{names} 模块的配置内容为空或缺少 [Section] 节");
+            self.status = format!("无法继续：{msg}，请补全或取消选用");
+            self.alert_async(
+                "存在空白或无效的已选模块",
+                &format!("{msg}。\n\n请补充有效配置内容，或取消选用对应模块后再预览或保存。"),
+                window,
+                cx,
+            );
+            cx.notify();
+            return None;
+        }
+        self.combined(cx)
+    }
+
     fn toggle_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.preview.is_some() {
             self.preview = None;
             cx.notify();
-        } else if let Some(text) = self.combined(cx) {
+        } else if let Some(text) = self.validate_and_combine(window, cx) {
             self.preview = Some(make_editor(text, window, cx));
             cx.notify();
         }
     }
 
-    fn quick_save(&mut self, cx: &mut Context<Self>) {
-        let Some(text) = self.combined(cx) else {
-            self.status = "请先选用至少一个模块后再保存".into();
-            cx.notify();
+    fn quick_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = self.validate_and_combine(window, cx) else {
             return;
         };
         if let Some(path) = self.last_export_path.clone() {
             self.write_export(path, text, cx);
         } else {
-            self.export(cx);
+            self.prompt_save_as(text, cx);
         }
     }
 
-    fn export(&mut self, cx: &mut Context<Self>) {
-        let Some(text) = self.combined(cx) else {
+    fn export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = self.validate_and_combine(window, cx) else {
             return;
         };
+        self.prompt_save_as(text, cx);
+    }
+
+    fn prompt_save_as(&mut self, text: String, cx: &mut Context<Self>) {
         let initial_dir = self
             .last_export_path
             .as_ref()
@@ -912,13 +1113,12 @@ impl Studio {
     }
 
     fn write_export(&mut self, path: PathBuf, text: String, cx: &mut Context<Self>) {
-        if path.exists()
-            && self.source_files.iter().any(|source| {
-                source
-                    .canonicalize()
-                    .is_ok_and(|p| Some(p) == path.canonicalize().ok())
-            })
-        {
+        let collides_source = path.exists()
+            && path
+                .canonicalize()
+                .ok()
+                .is_some_and(|canon| self.canonical_sources.contains(&canon));
+        if collides_source {
             self.status = "不能覆盖扫描库中的源 INI 文件，请另选保存路径".into();
         } else {
             let bytes = config::to_linux_ini_bytes(&text);
@@ -926,7 +1126,8 @@ impl Studio {
                 Ok(()) => {
                     for slot in &mut self.slots {
                         if let Some(sel) = &mut slot.selected {
-                            sel.modified = false;
+                            // Clear unexported dirty flag only; keep `customized` + `editor` across refreshes!
+                            sel.dirty = false;
                         }
                     }
                     self.last_export_path = Some(path.clone());
@@ -985,17 +1186,22 @@ impl Studio {
     fn sidebar_item(&self, idx: usize, slot: &Slot, cx: &Context<Self>) -> impl IntoElement {
         let active = self.active == idx && self.preview.is_none();
         let selected = slot.selected.as_ref();
+        let is_blank = slot.is_selected_blank(cx);
         let cand_count = slot.category.candidates.len();
-        let sub_text = selected
-            .and_then(|_| slot.selected_name())
-            .map(|n| short_name(n).to_string())
-            .unwrap_or_else(|| {
-                if cand_count == 0 {
-                    "库中无此模块".into()
-                } else {
-                    "未选用".into()
-                }
-            });
+        let sub_text = if is_blank {
+            "内容为空".into()
+        } else {
+            selected
+                .and_then(|_| slot.selected_name())
+                .map(|n| short_name(n).to_string())
+                .unwrap_or_else(|| {
+                    if cand_count == 0 {
+                        "库中无此模块".into()
+                    } else {
+                        "未选用".into()
+                    }
+                })
+        };
 
         row()
             .id(("module", idx))
@@ -1073,7 +1279,7 @@ impl Studio {
                 row()
                     .flex_none()
                     .gap_1()
-                    .when(selected.is_some_and(|s| s.modified), |r| {
+                    .when(selected.is_some_and(|s| s.dirty), |r| {
                         r.child(
                             div()
                                 .text_color(rgb(ACCENT))
@@ -1090,9 +1296,9 @@ impl Studio {
             .on_click(cx.listener(move |this, _, _, cx| this.select_module_tab(idx, cx)))
     }
 
-    fn sidebar(&self, ready: bool, cx: &Context<Self>) -> Div {
+    fn sidebar(&self, has_selection: bool, sidebar_w: f32, cx: &Context<Self>) -> Div {
         let previewing = self.preview.is_some();
-        let can_toggle_preview = previewing || ready;
+        let can_toggle_preview = previewing || has_selection;
         let core_indices: Vec<usize> = self
             .slots
             .iter()
@@ -1109,7 +1315,7 @@ impl Studio {
             .collect();
 
         column()
-            .w(px(self.sidebar_width))
+            .w(px(sidebar_w))
             .flex_none()
             .pl(px(10.))
             .pr(px(4.))
@@ -1172,7 +1378,7 @@ impl Studio {
                                     .cursor_pointer()
                                     .hover(|s| s.bg(rgb(ACCENT_SOFT_HOVER)))
                             })
-                            .when(!previewing && ready, |r| {
+                            .when(!previewing && has_selection, |r| {
                                 r.text_color(rgb(INK))
                                     .cursor_pointer()
                                     .hover(|s| s.bg(rgba(SIDEBAR_HOVER)))
@@ -1200,12 +1406,13 @@ impl Studio {
             )
     }
 
-    fn card_toolbar(&self, ready: bool, cx: &Context<Self>) -> Div {
+    fn card_toolbar(&self, has_selection: bool, cx: &Context<Self>) -> Div {
         let path_label = if self.root.as_os_str().is_empty() {
             "未打开配置目录".to_string()
         } else {
             clean_display_path(&self.root)
         };
+        let scanning = self.scanning;
 
         row()
             .h(px(46.))
@@ -1253,16 +1460,25 @@ impl Studio {
                 bar.child(
                     row()
                         .id("refresh-dir")
-                        .cursor_pointer()
                         .size(px(30.))
                         .justify_center()
                         .rounded_md()
-                        .text_color(rgb(MUTED))
-                        .hover(|s| s.bg(rgb(ROW_HOVER)).text_color(rgb(INK)))
-                        .child(icon(IconName::RefreshCw, 14.))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.refresh(window, cx);
-                        })),
+                        .text_color(rgb(if scanning { FAINT } else { MUTED }))
+                        .when(!scanning, |b| {
+                            b.cursor_pointer()
+                                .hover(|s| s.bg(rgb(ROW_HOVER)).text_color(rgb(INK)))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.refresh(window, cx);
+                                }))
+                        })
+                        .child(icon(
+                            if scanning {
+                                IconName::LoaderCircle
+                            } else {
+                                IconName::RefreshCw
+                            },
+                            14.,
+                        )),
                 )
             })
             .child(
@@ -1272,22 +1488,22 @@ impl Studio {
                     .px_3()
                     .rounded_md()
                     .text_color(rgb(0xffffff))
-                    .bg(rgb(if ready { ACCENT } else { 0xc9cdd4 }))
+                    .bg(rgb(if has_selection { ACCENT } else { 0xc9cdd4 }))
                     .child(icon(IconName::ArrowDown, 14.))
                     .child("另存为 robot.ini")
-                    .when(ready, |b| {
+                    .when(has_selection, |b| {
                         b.cursor_pointer()
                             .hover(|s| s.bg(rgb(ACCENT_HOVER)))
-                            .on_click(cx.listener(|this, _, _, cx| this.export(cx)))
+                            .on_click(cx.listener(|this, _, window, cx| this.export(window, cx)))
                     }),
             )
     }
 
-    fn candidate_list(&self, slot: &Slot, cx: &Context<Self>) -> Div {
+    fn candidate_list(&self, slot: &Slot, list_w: f32, cx: &Context<Self>) -> Div {
         let has_selected = slot.selected.is_some();
 
         column()
-            .w(px(self.list_width))
+            .w(px(list_w))
             .flex_none()
             .bg(rgb(PANEL_BG))
             .child(
@@ -1364,10 +1580,18 @@ impl Studio {
                                 let inspected = slot.inspected == Some(i);
                                 let selected =
                                     slot.selected.as_ref().is_some_and(|s| s.candidate == i);
-                                let modified = slot
+                                let is_dirty = slot
                                     .selected
                                     .as_ref()
-                                    .is_some_and(|s| s.candidate == i && s.modified);
+                                    .is_some_and(|s| s.candidate == i && s.dirty);
+                                let is_customized = slot
+                                    .selected
+                                    .as_ref()
+                                    .is_some_and(|s| s.candidate == i && s.customized);
+                                let is_missing = slot
+                                    .selected
+                                    .as_ref()
+                                    .is_some_and(|s| s.candidate == i && s.source_missing);
 
                                 row()
                                     .id(("cand", i))
@@ -1440,10 +1664,24 @@ impl Studio {
                                                         cand.sections.len(),
                                                         cand.line_count()
                                                     ))
-                                                    .when(modified, |r| {
+                                                    .when(is_missing, |r| {
                                                         r.child(
                                                             div()
                                                                 .text_color(rgb(ACCENT))
+                                                                .child("源不可用"),
+                                                        )
+                                                    })
+                                                    .when(is_dirty, |r| {
+                                                        r.child(
+                                                            div()
+                                                                .text_color(rgb(ACCENT))
+                                                                .child("未保存"),
+                                                        )
+                                                    })
+                                                    .when(!is_dirty && is_customized, |r| {
+                                                        r.child(
+                                                            div()
+                                                                .text_color(rgb(MUTED))
                                                                 .child("已修改"),
                                                         )
                                                     }),
@@ -1556,20 +1794,32 @@ impl Studio {
             .selected
             .as_ref()
             .is_some_and(|s| s.candidate == cand_idx);
-        let is_modified = slot
+        let is_dirty = slot
             .selected
             .as_ref()
-            .is_some_and(|s| s.candidate == cand_idx && s.modified);
+            .is_some_and(|s| s.candidate == cand_idx && s.dirty);
+        let is_customized = slot
+            .selected
+            .as_ref()
+            .is_some_and(|s| s.candidate == cand_idx && s.customized);
+        let is_missing = slot
+            .selected
+            .as_ref()
+            .is_some_and(|s| s.candidate == cand_idx && s.source_missing);
 
-        // If selected and edited, parse live editor text so collapsible view stays in sync.
-        let sections: Vec<config::IniSection> = if is_selected {
-            if let Some(editor) = slot.selected.as_ref().and_then(|s| s.editor.as_ref()) {
-                config::parse_sections(&editor.read(cx).value())
+        // Only parse sections in Sections view; skip parsing completely during RawEdit typing!
+        let sections: Vec<config::IniSection> = if self.view_mode == ViewMode::Sections {
+            if is_selected {
+                if let Some(editor) = slot.selected.as_ref().and_then(|s| s.editor.as_ref()) {
+                    config::parse_sections(&editor.read(cx).value())
+                } else {
+                    cand.sections.clone()
+                }
             } else {
                 cand.sections.clone()
             }
         } else {
-            cand.sections.clone()
+            Vec::new()
         };
         let total_sections = sections.len();
         let all_expanded = total_sections > 0 && self.expanded.len() >= total_sections;
@@ -1579,6 +1829,7 @@ impl Studio {
 
         column()
             .flex_1()
+            .min_w(px(MIN_INSPECTOR_W))
             .bg(rgb(INSPECTOR_BG))
             .child(
                 // Inspector header
@@ -1604,7 +1855,19 @@ impl Studio {
                             .text_color(rgb(INK))
                             .child(cand.source_name.clone()),
                     )
-                    .when(is_modified, |h| {
+                    .when(is_missing, |h| {
+                        h.child(
+                            div()
+                                .px_2()
+                                .py(px(2.))
+                                .rounded_md()
+                                .bg(rgb(ACCENT_SOFT))
+                                .text_xs()
+                                .text_color(rgb(ACCENT_TEXT_SOFT))
+                                .child("源文件不可用（保留编辑）"),
+                        )
+                    })
+                    .when(is_dirty, |h| {
                         h.child(
                             div()
                                 .px_2()
@@ -1615,7 +1878,21 @@ impl Studio {
                                 .text_color(rgb(ACCENT_TEXT_SOFT))
                                 .child("未保存 · Ctrl+S"),
                         )
-                        .child(
+                    })
+                    .when(!is_dirty && is_customized, |h| {
+                        h.child(
+                            div()
+                                .px_2()
+                                .py(px(2.))
+                                .rounded_md()
+                                .bg(rgb(CODE_BG))
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child("已修改（已保存）"),
+                        )
+                    })
+                    .when(is_customized && !is_missing, |h| {
+                        h.child(
                             div()
                                 .id("revert-btn")
                                 .cursor_pointer()
@@ -1951,14 +2228,17 @@ impl Studio {
             .hover(|s| s.bg(rgb(ROW_HOVER)))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                     if ev.click_count >= 2 {
                         this.list_width = DEFAULT_LIST_W;
                         this.dragging = None;
                     } else {
+                        let (_, eff_list_w) =
+                            this.effective_widths(f32::from(window.viewport_size().width));
+                        this.list_width = eff_list_w;
                         this.dragging = Some(DragSplit::CandidateList {
                             start_x: f32::from(ev.position.x),
-                            start_w: this.list_width,
+                            start_w: eff_list_w,
                         });
                     }
                     cx.notify();
@@ -1989,14 +2269,17 @@ impl Studio {
             .hover(|s| s.bg(rgba(0x00000008)))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                     if ev.click_count >= 2 {
                         this.sidebar_width = DEFAULT_SIDEBAR_W;
                         this.dragging = None;
                     } else {
+                        let (eff_sidebar_w, _) =
+                            this.effective_widths(f32::from(window.viewport_size().width));
+                        this.sidebar_width = eff_sidebar_w;
                         this.dragging = Some(DragSplit::Sidebar {
                             start_x: f32::from(ev.position.x),
-                            start_w: this.sidebar_width,
+                            start_w: eff_sidebar_w,
                         });
                     }
                     cx.notify();
@@ -2004,7 +2287,7 @@ impl Studio {
             )
     }
 
-    fn main_card(&self, ready: bool, cx: &Context<Self>) -> Div {
+    fn main_card(&self, has_selection: bool, list_w: f32, cx: &Context<Self>) -> Div {
         let count = self.selected_count();
         let message = self.status.clone();
 
@@ -2018,7 +2301,7 @@ impl Studio {
             .border_color(rgb(BORDER))
             .bg(rgb(PANEL_BG))
             .overflow_hidden()
-            .child(self.card_toolbar(ready, cx))
+            .child(self.card_toolbar(has_selection, cx))
             .child(if let Some(preview) = &self.preview {
                 self.preview_pane(preview, cx)
             } else if self.slots.is_empty() {
@@ -2031,7 +2314,7 @@ impl Studio {
                     .min_w_0()
                     .items_stretch()
                     .gap_0()
-                    .child(self.candidate_list(slot, cx))
+                    .child(self.candidate_list(slot, list_w, cx))
                     .child(self.list_splitter(cx))
                     .child(self.inspector(slot, cx))
             })
@@ -2075,8 +2358,10 @@ impl Studio {
 }
 
 impl Render for Studio {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let ready = self.combined(cx).is_some();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let has_selection = self.selected_count() > 0;
+        let viewport_w = f32::from(window.viewport_size().width);
+        let (sidebar_w, list_w) = self.effective_widths(viewport_w);
 
         column()
             .size_full()
@@ -2084,7 +2369,7 @@ impl Render for Studio {
             .font_family("Microsoft YaHei UI")
             .text_color(rgb(INK))
             .bg(rgba(SHELL_BG))
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
                 let Some(drag) = this.dragging else {
                     return;
                 };
@@ -2093,6 +2378,7 @@ impl Render for Studio {
                     cx.notify();
                     return;
                 }
+                let viewport_w = f32::from(window.viewport_size().width);
                 let dx = f32::from(ev.position.x)
                     - match drag {
                         DragSplit::Sidebar { start_x, .. }
@@ -2100,10 +2386,16 @@ impl Render for Studio {
                     };
                 match drag {
                     DragSplit::Sidebar { start_w, .. } => {
-                        this.sidebar_width = (start_w + dx).clamp(MIN_SIDEBAR_W, MAX_SIDEBAR_W);
+                        let max_w =
+                            (viewport_w - MIN_INSPECTOR_W - SPLIT_CHROME_W - this.list_width)
+                                .clamp(MIN_SIDEBAR_W, MAX_SIDEBAR_W);
+                        this.sidebar_width = (start_w + dx).clamp(MIN_SIDEBAR_W, max_w);
                     }
                     DragSplit::CandidateList { start_w, .. } => {
-                        this.list_width = (start_w + dx).clamp(MIN_LIST_W, MAX_LIST_W);
+                        let max_w =
+                            (viewport_w - MIN_INSPECTOR_W - SPLIT_CHROME_W - this.sidebar_width)
+                                .clamp(MIN_LIST_W, MAX_LIST_W);
+                        this.list_width = (start_w + dx).clamp(MIN_LIST_W, max_w);
                     }
                 }
                 cx.notify();
@@ -2125,10 +2417,10 @@ impl Render for Studio {
                     .items_stretch()
                     .gap_0()
                     .when(!self.slots.is_empty(), |r| {
-                        r.child(self.sidebar(ready, cx))
+                        r.child(self.sidebar(has_selection, sidebar_w, cx))
                             .child(self.sidebar_splitter(cx))
                     })
-                    .child(self.main_card(ready, cx)),
+                    .child(self.main_card(has_selection, list_w, cx)),
             )
     }
 }
@@ -2174,13 +2466,13 @@ fn main() {
                 false
             });
             let weak_keys = studio.downgrade();
-            cx.intercept_keystrokes(move |ev, _, cx| {
+            cx.intercept_keystrokes(move |ev, window, cx| {
                 let ks = &ev.keystroke;
                 if !ks.modifiers.control || ks.modifiers.alt {
                     return;
                 }
                 if !ks.modifiers.shift && ks.key.eq_ignore_ascii_case("s") {
-                    let _ = weak_keys.update(cx, |this, cx| this.quick_save(cx));
+                    let _ = weak_keys.update(cx, |this, cx| this.quick_save(window, cx));
                     cx.stop_propagation();
                     return;
                 }

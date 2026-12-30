@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
 };
@@ -16,6 +16,8 @@ const CORE_MODULES: &[(&str, &str, &str)] = &[
 
 /// Extra known prefixes preserved in canonical order when present.
 const EXTRA_KNOWN_ORDER: &[&str] = &["R.L", "R.R0", "R.R1"];
+
+const MAX_SCAN_DEPTH: usize = 12;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IniSection {
@@ -91,9 +93,13 @@ pub struct ModuleCategory {
 #[derive(Clone, Debug)]
 pub struct Library {
     pub source_files: Vec<PathBuf>,
+    /// Pre-computed canonical paths of all scanned templates for O(1) overwrite protection.
+    pub canonical_sources: HashSet<PathBuf>,
     pub modules: Vec<ModuleCategory>,
     /// True when loaded from a directory-structured modular library (`Robot/`, `Arm0/`, ...).
     pub is_modular_dir: bool,
+    /// Non-fatal warnings for files skipped due to read locks, invalid encoding, or missing `[Section]`.
+    pub warnings: Vec<String>,
 }
 
 fn known_module_meta(name: &str) -> Option<(String, String, String, bool)> {
@@ -210,6 +216,7 @@ pub fn to_linux_ini_bytes(text: &str) -> Vec<u8> {
 }
 
 /// Parse an INI document purely by `[Section]` headers, preserving comments and lines as Linux LF.
+/// Files without any valid `[Section]` header return an empty list (no synthetic `RAW` section).
 pub fn parse_sections(text: &str) -> Vec<IniSection> {
     let cleaned = normalize_linux_text(text);
     let mut sections: Vec<IniSection> = Vec::new();
@@ -245,11 +252,6 @@ pub fn parse_sections(text: &str) -> Vec<IniSection> {
             header,
             raw: trim_trailing_blank_lines(&current_lines),
         });
-    } else if !preamble.is_empty() {
-        sections.push(IniSection {
-            header: "RAW".into(),
-            raw: preamble.join("\n"),
-        });
     }
 
     sections
@@ -271,12 +273,24 @@ pub fn join_sections(sections: &[IniSection]) -> String {
         .join("\n")
 }
 
-fn read_text_lossy(path: &Path) -> io::Result<String> {
+/// Strictly decode UTF-8 text; reject UTF-16, binary NUL bytes, and invalid UTF-8 sequences
+/// so corrupted or garbled characters are never silently exported to a robot controller.
+fn read_utf8_strict(path: &Path) -> io::Result<String> {
     let bytes = fs::read(path)?;
-    Ok(match String::from_utf8(bytes) {
-        Ok(s) => s,
-        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
-    })
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "文件为 UTF-16 编码，仅支持 UTF-8",
+        ));
+    }
+    if bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "文件包含空字节（非纯文本 UTF-8）",
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "文件不是有效的 UTF-8 编码"))
 }
 
 fn is_template_ini(path: &Path) -> bool {
@@ -289,19 +303,40 @@ fn is_template_ini(path: &Path) -> bool {
             .is_some_and(|name| name.eq_ignore_ascii_case("robot.ini"))
 }
 
-fn collect_ini_files(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+fn is_symlink_or_reparse(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+fn collect_ini_files_guarded(
+    dir: &Path,
+    depth: usize,
+    visited: &mut HashSet<PathBuf>,
+    out: &mut Vec<PathBuf>,
+) -> io::Result<()> {
+    if depth > MAX_SCAN_DEPTH {
+        return Ok(());
+    }
+    if let Ok(canon) = dir.canonicalize()
+        && !visited.insert(canon)
+    {
+        return Ok(());
+    }
     let mut entries = fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>()?;
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         let path = entry.path();
+        if is_symlink_or_reparse(&path) {
+            continue;
+        }
+        let hidden = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with('.'));
+        if hidden {
+            continue;
+        }
         if path.is_dir() {
-            let hidden = entry
-                .file_name()
-                .to_str()
-                .is_some_and(|n| n.starts_with('.'));
-            if !hidden {
-                collect_ini_files(&path, out)?;
-            }
+            collect_ini_files_guarded(&path, depth + 1, visited, out)?;
         } else if is_template_ini(&path) {
             out.push(path);
         }
@@ -309,26 +344,99 @@ fn collect_ini_files(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
     Ok(())
 }
 
-/// Detect whether `root` is organized as a modular subdirectory library (`Robot/`, `Arm0/`, ...).
+fn collect_direct_ini_files(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut entries = fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    let mut out = Vec::new();
+    for entry in entries {
+        let path = entry.path();
+        if !is_symlink_or_reparse(&path) && is_template_ini(&path) {
+            out.push(path);
+        }
+    }
+    Ok(out)
+}
+
+/// True if `dir` itself looks like a modular library root (contains known module subfolders like `Robot/`).
+fn looks_like_modular_library(dir: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    rd.flatten().any(|entry| {
+        let p = entry.path();
+        p.is_dir()
+            && !is_symlink_or_reparse(&p)
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| known_module_meta(n).is_some())
+    })
+}
+
+/// Heuristic: does this folder contain whole-machine INIs (files spanning >= 3 distinct `R.*` modules)?
+fn looks_like_whole_machine_dir(files: &[PathBuf]) -> bool {
+    files.iter().take(4).any(|path| {
+        let Ok(text) = read_utf8_strict(path) else {
+            return false;
+        };
+        let distinct: HashSet<String> = parse_sections(&text)
+            .into_iter()
+            .map(|s| classify_section(&s.header).0)
+            .collect();
+        distinct.len() >= 3
+    })
+}
+
+fn build_canonical_set(paths: &[PathBuf]) -> HashSet<PathBuf> {
+    paths.iter().filter_map(|p| p.canonicalize().ok()).collect()
+}
+
+/// Detect whether `root` is:
+/// - a parent wrapper directory containing multiple sub-libraries (e.g. `config_file/` with `cfg_modular` + `cfg_default`) -> return helpful error;
+/// - a valid modular directory (`Robot/`, `Arm0/`, ...) -> return `Ok(Some(Library))`;
+/// - a flat directory -> return `Ok(None)` so `scan()` falls back to auto-split mode.
 fn scan_modular_subdirs(root: &Path) -> io::Result<Option<Library>> {
     let mut entries = fs::read_dir(root)?.collect::<io::Result<Vec<_>>>()?;
     entries.sort_by_key(|e| e.file_name());
 
     let mut subdirs: Vec<(String, PathBuf, Vec<PathBuf>)> = Vec::new();
+    let mut nested_library_hints: Vec<String> = Vec::new();
+
     for entry in entries {
         let path = entry.path();
-        if !path.is_dir() {
+        if !path.is_dir() || is_symlink_or_reparse(&path) {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') {
             continue;
         }
-        let mut files = Vec::new();
-        collect_ini_files(&path, &mut files)?;
-        if !files.is_empty() || known_module_meta(&name).is_some() {
-            subdirs.push((name, path, files));
+        let direct_files = collect_direct_ini_files(&path)?;
+        let is_known_module = known_module_meta(&name).is_some();
+
+        if !is_known_module && looks_like_modular_library(&path) {
+            nested_library_hints.push(name);
+            continue;
         }
+        if !is_known_module
+            && !direct_files.is_empty()
+            && looks_like_whole_machine_dir(&direct_files)
+        {
+            nested_library_hints.push(name);
+            continue;
+        }
+
+        if !direct_files.is_empty() || is_known_module {
+            subdirs.push((name, path, direct_files));
+        }
+    }
+
+    if !nested_library_hints.is_empty() {
+        return Err(io::Error::other(format!(
+            "检测到所选目录是上级容器目录（包含子配置库：{}），请直接打开具体的配置目录（例如 {}）。",
+            nested_library_hints.join("、"),
+            nested_library_hints[0]
+        )));
     }
 
     let known_dir_count = subdirs
@@ -337,19 +445,14 @@ fn scan_modular_subdirs(root: &Path) -> io::Result<Option<Library>> {
         .count();
     let populated_dir_count = subdirs.iter().filter(|(_, _, f)| !f.is_empty()).count();
 
-    // Treat as modular directory library if we see any known module folder (Robot/Arm0/...)
-    // or >= 2 populated module folders whose files are direct children (not nested container dirs like `config_file/`).
-    let has_direct_ini_in_subdirs = subdirs.iter().any(|(_, dir, files)| {
-        files
-            .iter()
-            .any(|f| f.parent().is_some_and(|p| p == dir.as_path()))
-    });
-    if !(known_dir_count >= 1 || (populated_dir_count >= 2 && has_direct_ini_in_subdirs)) {
+    if !(known_dir_count >= 1 || populated_dir_count >= 2) {
         return Ok(None);
     }
 
     let mut source_files = Vec::new();
+    let mut warnings = Vec::new();
     let mut modules = Vec::new();
+
     for (dir_name, dir_path, files) in subdirs {
         let (id, tag, subtitle, is_core) = known_module_meta(&dir_name).unwrap_or_else(|| {
             (
@@ -361,23 +464,27 @@ fn scan_modular_subdirs(root: &Path) -> io::Result<Option<Library>> {
         });
         let mut candidates = Vec::new();
         for path in files {
-            let text = match read_text_lossy(&path) {
-                Ok(t) => t,
-                Err(_) => continue,
-            };
-            let sections = parse_sections(&text);
-            if sections.is_empty() {
-                continue;
-            }
-            let source_name = path
+            let rel = path
                 .strip_prefix(&dir_path)
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");
+            let text = match read_utf8_strict(&path) {
+                Ok(t) => t,
+                Err(err) => {
+                    warnings.push(format!("{id}/{rel}：{err}"));
+                    continue;
+                }
+            };
+            let sections = parse_sections(&text);
+            if sections.is_empty() {
+                warnings.push(format!("{id}/{rel}：未包含有效 [Section] 节"));
+                continue;
+            }
             source_files.push(path.clone());
             candidates.push(Candidate {
                 source_path: path,
-                source_name,
+                source_name: rel,
                 sections,
             });
         }
@@ -393,14 +500,23 @@ fn scan_modular_subdirs(root: &Path) -> io::Result<Option<Library>> {
     }
 
     if source_files.is_empty() {
+        if !warnings.is_empty() {
+            return Err(io::Error::other(format!(
+                "目录中的 .ini 文件均无法加载（首项原因：{}）。",
+                warnings[0]
+            )));
+        }
         return Ok(None);
     }
 
     modules.sort_by_key(|m| module_sort_key(&m.id));
+    let canonical_sources = build_canonical_set(&source_files);
     Ok(Some(Library {
         source_files,
+        canonical_sources,
         modules,
         is_modular_dir: true,
+        warnings,
     }))
 }
 
@@ -412,9 +528,10 @@ pub fn scan(root: &Path) -> io::Result<Library> {
         return Ok(modular);
     }
 
-    let mut source_files = Vec::new();
-    collect_ini_files(root, &mut source_files)?;
-    if source_files.is_empty() {
+    let mut raw_files = Vec::new();
+    let mut visited = HashSet::new();
+    collect_ini_files_guarded(root, 0, &mut visited, &mut raw_files)?;
+    if raw_files.is_empty() {
         return Err(io::Error::other(
             "所选目录及其子目录中未找到任何 .ini 模板文件。",
         ));
@@ -429,21 +546,29 @@ pub fn scan(root: &Path) -> io::Result<Library> {
         grouped.insert(id.into(), Vec::new());
     }
 
-    for path in &source_files {
-        let text = match read_text_lossy(path) {
+    let mut source_files = Vec::new();
+    let mut warnings = Vec::new();
+
+    for path in raw_files {
+        let source_name = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let text = match read_utf8_strict(&path) {
             Ok(t) => t,
-            Err(_) => continue,
+            Err(err) => {
+                warnings.push(format!("{source_name}：{err}"));
+                continue;
+            }
         };
         let sections = parse_sections(&text);
         if sections.is_empty() {
+            warnings.push(format!("{source_name}：未包含有效 [Section] 节"));
             continue;
         }
-        let source_name = path
-            .strip_prefix(root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/");
 
+        source_files.push(path.clone());
         let mut per_module: BTreeMap<String, Vec<IniSection>> = BTreeMap::new();
         for section in sections {
             let (id, tag, subtitle, is_core) = classify_section(&section.header);
@@ -482,15 +607,23 @@ pub fn scan(root: &Path) -> io::Result<Library> {
     }
 
     if modules.iter().all(|m| m.candidates.is_empty()) {
+        if let Some(first) = warnings.first() {
+            return Err(io::Error::other(format!(
+                "目录中的 .ini 文件均无法加载（首项原因：{first}）。"
+            )));
+        }
         return Err(io::Error::other(
             "目录中的 .ini 文件未包含可识别的 [Section] 配置节。",
         ));
     }
 
+    let canonical_sources = build_canonical_set(&source_files);
     Ok(Library {
         source_files,
+        canonical_sources,
         modules,
         is_modular_dir: false,
+        warnings,
     })
 }
 
@@ -557,6 +690,13 @@ mod tests {
     }
 
     #[test]
+    fn parse_rejects_comment_only_and_sectionless_text() {
+        assert!(parse_sections("").is_empty());
+        assert!(parse_sections("; only a comment\n# another").is_empty());
+        assert!(parse_sections("xyz\nabc=123").is_empty());
+    }
+
+    #[test]
     fn merge_outputs_linux_utf8_no_bom_lf_with_trailing_newline() {
         let robot = "\u{feff}[R.BASIC]\r\n; 中文注释\r\nName=Luna\r\n";
         let arm0 = "[R.A0.BASIC]\r\nDof=7\r\n[R.A0.CTRL]\r\nA=1";
@@ -603,6 +743,33 @@ mod tests {
     }
 
     #[test]
+    fn scan_rejects_invalid_utf8_utf16_and_sectionless_with_warnings() -> io::Result<()> {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("encoding-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("Robot"))?;
+        fs::write(root.join("Robot/valid.ini"), "[R.BASIC]\nName=Good\n")?;
+        fs::write(
+            root.join("Robot/bad_utf8.ini"),
+            [0x5B, 0x52, 0x5D, 0x0A, 0xFF, 0xFE],
+        )?;
+        fs::write(
+            root.join("Robot/utf16.ini"),
+            [0xFF, 0xFE, b'[', 0, b'A', 0, b']', 0],
+        )?;
+        fs::write(root.join("Robot/no_section.ini"), "xyz\nfoo=bar\n")?;
+
+        let lib = scan(&root)?;
+        let robot = lib.modules.iter().find(|m| m.id == "Robot").unwrap();
+        assert_eq!(robot.candidates.len(), 1);
+        assert_eq!(robot.candidates[0].source_name, "valid.ini");
+        assert_eq!(lib.warnings.len(), 3);
+
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
     fn scan_modular_directory_keeps_blocks_intact_and_supports_custom_folders() -> io::Result<()> {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("target")
@@ -624,7 +791,6 @@ mod tests {
         let robot = lib.modules.iter().find(|m| m.id == "Robot").unwrap();
         let head = lib.modules.iter().find(|m| m.id == "Head").unwrap();
         let gripper = lib.modules.iter().find(|m| m.id == "Gripper").unwrap();
-        // Robot/Base.ini keeps both [R.BASIC] and [R.L.BASIC] intact inside Robot
         assert_eq!(robot.candidates.len(), 1);
         assert_eq!(robot.candidates[0].source_name, "Base.ini");
         assert_eq!(robot.candidates[0].sections.len(), 2);
@@ -632,6 +798,17 @@ mod tests {
         assert_eq!(gripper.candidates[0].source_name, "Claw.ini");
 
         fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn scan_rejects_parent_wrapper_directory() -> io::Result<()> {
+        let cfg_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config_file");
+        if cfg_root.join("cfg_modular").is_dir() && cfg_root.join("cfg_default").is_dir() {
+            let err = scan(&cfg_root).unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("上级容器目录"), "unexpected error: {msg}");
+        }
+        Ok(())
     }
 
     #[test]
@@ -645,6 +822,7 @@ mod tests {
         let lib = scan(&cfg_default)?;
         assert!(!lib.is_modular_dir);
         assert_eq!(lib.source_files.len(), 16);
+        assert_eq!(lib.canonical_sources.len(), 16);
 
         let target = "GentoLuna-V3.0_M6SLC-615-B-V1.0.ini";
         let picked: Vec<(&str, String)> = lib
@@ -665,7 +843,6 @@ mod tests {
         original.push('\n');
         assert_eq!(merged, original);
 
-        // If `config_file/cfg_modular` has been generated, verify modular mode roundtrip too.
         let cfg_modular = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("config_file")
             .join("cfg_modular");
@@ -673,6 +850,7 @@ mod tests {
             let mod_lib = scan(&cfg_modular)?;
             assert!(mod_lib.is_modular_dir);
             assert!(mod_lib.modules.len() >= 9);
+            assert!(mod_lib.warnings.is_empty());
             let picks = [
                 ("Robot", "GentoLuna-V3.0_M6SLC-615-B-V1.0.ini"),
                 ("Arm0", "GentoLuna-V2-V3_M6SLC-615-B-V1.0.ini"),
