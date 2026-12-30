@@ -69,6 +69,10 @@ pub struct Candidate {
     /// Display name relative to its module folder (modular mode) or root (auto-split mode).
     pub source_name: String,
     pub sections: Vec<IniSection>,
+    /// Entire source including BOM, blank lines and comments. Split INIs are read-only.
+    pub original: Option<String>,
+    pub has_backup: bool,
+    pub missing: bool,
 }
 
 impl Candidate {
@@ -303,7 +307,7 @@ fn is_template_ini(path: &Path) -> bool {
             .is_some_and(|name| name.eq_ignore_ascii_case("robot.ini"))
 }
 
-fn is_symlink_or_reparse(path: &Path) -> bool {
+pub(crate) fn is_symlink_or_reparse(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| {
         #[cfg(windows)]
         {
@@ -497,6 +501,9 @@ fn scan_modular_subdirs(root: &Path) -> io::Result<Option<Library>> {
             }
             source_files.push(path.clone());
             candidates.push(Candidate {
+                original: Some(text),
+                has_backup: crate::storage::backup_path(root, &path).is_ok_and(|p| p.is_file()),
+                missing: false,
                 source_path: path,
                 source_name: rel,
                 sections,
@@ -537,6 +544,9 @@ fn scan_modular_subdirs(root: &Path) -> io::Result<Option<Library>> {
 /// - Primary mode: directory-structured modular library (`Robot/*.ini`, `Arm0/*.ini`, `Head/*.ini`, ...).
 /// - Compatibility fallback: flat whole-machine INI directory (`cfg_default/*.ini`), auto-split by `[Section]` prefix.
 pub fn scan(root: &Path) -> io::Result<Library> {
+    if crate::storage::is_backup(root) {
+        return Err(io::Error::other("请选择配置库，不要打开初始备份目录"));
+    }
     if let Some(modular) = scan_modular_subdirs(root)? {
         return Ok(modular);
     }
@@ -595,6 +605,9 @@ pub fn scan(root: &Path) -> io::Result<Library> {
 
         for (id, secs) in per_module {
             grouped.entry(id).or_default().push(Candidate {
+                original: None,
+                has_backup: false,
+                missing: false,
                 source_path: path.clone(),
                 source_name: source_name.clone(),
                 sections: secs,

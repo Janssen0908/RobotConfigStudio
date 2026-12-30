@@ -1,6 +1,9 @@
 #![windows_subsystem = "windows"]
 
 mod config;
+#[cfg(test)]
+mod file_tests;
+mod storage;
 
 use gpui_kit::{
     assets::IconName,
@@ -13,7 +16,6 @@ use gpui_kit::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    fs,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock},
 };
@@ -79,83 +81,51 @@ enum ViewMode {
     RawEdit,
 }
 
-struct Selection {
-    candidate: usize,
-    editor: Option<Entity<EditorState>>,
-    /// True if edited content diverges from the disk template (persists across exports).
-    customized: bool,
-    /// True if there are unexported edits since the last save.
-    dirty: bool,
-    /// A cached candidate is available only while its original selection is retained.
-    source_missing: bool,
-    _changes: Option<Subscription>,
-}
-
-impl Selection {
-    fn clean(candidate: usize) -> Self {
-        Self {
-            candidate,
-            editor: None,
-            customized: false,
-            dirty: false,
-            source_missing: false,
-            _changes: None,
-        }
-    }
+struct Draft {
+    // The version the user started editing, for external-change checks.
+    base: String,
+    text: String,
 }
 
 struct Slot {
     category: config::ModuleCategory,
     inspected: Option<usize>,
-    selected: Option<Selection>,
+    selected: Option<usize>,
 }
 
 impl Slot {
-    fn clear_selection(&mut self) {
-        if let Some(sel) = self.selected.take()
-            && sel.source_missing
-        {
-            // Refresh appends the cached candidate last, so live indices stay stable.
-            debug_assert_eq!(sel.candidate + 1, self.category.candidates.len());
-            self.category.candidates.pop();
-            if self.inspected == Some(sel.candidate) {
-                self.inspected = (!self.category.candidates.is_empty()).then_some(0);
+    fn selected_file(&self) -> Option<&config::Candidate> {
+        self.category.candidates.get(self.selected?)
+    }
+
+    fn inspected_file(&self) -> Option<&config::Candidate> {
+        self.category.candidates.get(self.inspected?)
+    }
+
+    // A missing file only remains visible while selected or holding an unsaved draft.
+    fn prune_cache(&mut self, drafts: &HashMap<PathBuf, Draft>) {
+        let files = &mut self.category.candidates;
+        for i in (0..files.len()).rev() {
+            if !files[i].missing
+                || self.selected == Some(i)
+                || drafts.contains_key(&files[i].source_path)
+            {
+                continue;
+            }
+            files.remove(i);
+            if let Some(sel) = &mut self.selected
+                && *sel > i
+            {
+                *sel -= 1;
+            }
+            if let Some(idx) = self.inspected {
+                self.inspected = if idx == i {
+                    self.selected.or_else(|| (!files.is_empty()).then_some(0))
+                } else {
+                    Some(if idx > i { idx - 1 } else { idx })
+                };
             }
         }
-    }
-
-    fn selected_text(&self, cx: &App) -> Option<String> {
-        let sel = self.selected.as_ref()?;
-        if let Some(editor) = &sel.editor {
-            Some(editor.read(cx).value().to_string())
-        } else {
-            self.category
-                .candidates
-                .get(sel.candidate)
-                .map(config::Candidate::text)
-        }
-    }
-
-    fn is_selected_blank(&self, cx: &App) -> bool {
-        let Some(sel) = &self.selected else {
-            return false;
-        };
-        if let Some(editor) = &sel.editor {
-            editor.read(cx).value().trim().is_empty()
-        } else {
-            self.category
-                .candidates
-                .get(sel.candidate)
-                .is_none_or(|c| c.sections.is_empty())
-        }
-    }
-
-    fn selected_name(&self) -> Option<&str> {
-        let sel = self.selected.as_ref()?;
-        self.category
-            .candidates
-            .get(sel.candidate)
-            .map(|c| c.source_name.as_str())
     }
 }
 
@@ -164,6 +134,8 @@ struct Studio {
     source_files: Vec<PathBuf>,
     canonical_sources: HashSet<PathBuf>,
     slots: Vec<Slot>,
+    drafts: HashMap<PathBuf, Draft>,
+    editor: Option<(Entity<EditorState>, Subscription)>,
     active: usize,
     view_mode: ViewMode,
     expanded: HashSet<usize>,
@@ -187,6 +159,8 @@ impl Default for Studio {
             source_files: Vec::new(),
             canonical_sources: HashSet::new(),
             slots: Vec::new(),
+            drafts: HashMap::new(),
+            editor: None,
             active: 0,
             view_mode: ViewMode::Sections,
             expanded: HashSet::new(),
@@ -299,9 +273,7 @@ impl Studio {
     }
 
     fn has_modifications(&self) -> bool {
-        self.slots
-            .iter()
-            .any(|s| s.selected.as_ref().is_some_and(|d| d.dirty))
+        !self.drafts.is_empty()
     }
 
     fn confirm_async(
@@ -385,17 +357,15 @@ impl Studio {
         }
     }
 
-    fn inspected_section_count(&self, slot: &Slot, idx: usize, cx: &App) -> usize {
-        if let Some(sel) = &slot.selected
-            && sel.candidate == idx
-            && let Some(editor) = &sel.editor
-        {
-            return config::parse_sections(&editor.read(cx).value()).len();
-        }
-        slot.category
-            .candidates
-            .get(idx)
-            .map_or(0, |c| c.sections.len())
+    fn inspected_section_count(&self, slot: &Slot, idx: usize, _cx: &App) -> usize {
+        let Some(file) = slot.category.candidates.get(idx) else {
+            return 0;
+        };
+        self.drafts
+            .get(&file.source_path)
+            .map_or(file.sections.len(), |d| {
+                config::parse_sections(&d.text).len()
+            })
     }
 
     fn pick_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -419,20 +389,36 @@ impl Studio {
     }
 
     fn load(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        if self.has_modifications() {
-            self.confirm_async(
-                "仍有未保存的修改，确定切换配置目录吗？",
-                Some("切换后当前未保存的编辑将丢失，源模板文件不受影响。"),
-                "放弃并切换",
-                window,
-                cx,
-                move |this, window, cx| {
-                    this.start_load_scan(root, window, cx);
-                },
-            );
-        } else {
+        if !self.has_modifications() {
             self.start_load_scan(root, window, cx);
+            return;
         }
+        let rev = self.edit_revision;
+        let rx = window.prompt(
+            PromptLevel::Warning,
+            "切换配置目录前保存全部修改？",
+            Some("放弃将丢失全部未保存修改。导出整机配置不会保存模块原件。"),
+            &[
+                PromptButton::ok("保存全部"),
+                PromptButton::new("放弃并切换"),
+                PromptButton::cancel("取消"),
+            ],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(choice @ (0 | 1)) = rx.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.edit_revision != rev {
+                    this.status = "文件已变化，请重新确认切换".into();
+                } else if choice == 1 || this.save_all() {
+                    this.start_load_scan(root, window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn start_load_scan(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -483,6 +469,8 @@ impl Studio {
             self.status = "扫描期间有新编辑，已取消切换目录并保留当前配置".into();
             return false;
         }
+        self.drafts.clear();
+        self.editor = None;
         let file_count = lib.source_files.len();
         let module_count = lib.modules.len();
         let warn_count = lib.warnings.len();
@@ -556,83 +544,69 @@ impl Studio {
         .detach();
     }
 
-    fn refresh_slots(&mut self, lib: config::Library) -> usize {
-        struct PrevSlot {
-            category_meta: (String, String, bool),
-            inspected: Option<PathBuf>,
-            selected: Option<(config::Candidate, Selection)>,
-        }
-
+    fn refresh_slots(&mut self, mut lib: config::Library) -> usize {
         let active_id = self.slots.get(self.active).map(|s| s.category.id.clone());
-        let mut prev_map: HashMap<String, PrevSlot> = HashMap::new();
+        self.source_files = lib.source_files;
+        self.canonical_sources.extend(lib.canonical_sources);
+        let mut previous = HashMap::new();
         for slot in self.slots.drain(..) {
-            let inspected = slot
-                .inspected
-                .and_then(|i| slot.category.candidates.get(i))
-                .map(|c| c.source_path.clone());
-            let selected = slot.selected.and_then(|sel| {
-                slot.category
-                    .candidates
-                    .get(sel.candidate)
-                    .cloned()
-                    .map(|cand| (cand, sel))
-            });
-            prev_map.insert(
-                slot.category.id,
-                PrevSlot {
-                    category_meta: (
-                        slot.category.tag,
-                        slot.category.subtitle,
-                        slot.category.is_core,
-                    ),
-                    inspected,
-                    selected,
-                },
-            );
+            // A whole module folder can disappear while an edit is in progress.
+            if !lib.modules.iter().any(|m| m.id == slot.category.id)
+                && (slot.selected.is_some()
+                    || slot
+                        .category
+                        .candidates
+                        .iter()
+                        .any(|c| self.drafts.contains_key(&c.source_path)))
+            {
+                let old = &slot.category;
+                lib.modules.push(config::ModuleCategory {
+                    id: old.id.clone(),
+                    tag: old.tag.clone(),
+                    subtitle: old.subtitle.clone(),
+                    is_core: old.is_core,
+                    candidates: Vec::new(),
+                });
+            }
+            previous.insert(slot.category.id.clone(), slot);
         }
 
-        self.source_files = lib.source_files;
-        // Keep protecting unavailable templates until the user switches libraries.
-        self.canonical_sources.extend(lib.canonical_sources);
-        let mut preserved_missing = 0usize;
-
+        let mut missing = 0;
         self.slots = lib
             .modules
             .into_iter()
             .map(|mut category| {
-                let (inspected_path, selected_info) = match prev_map.remove(&category.id) {
-                    Some(prev) => (prev.inspected, prev.selected),
-                    None => (None, None),
-                };
-
-                let selected = selected_info.map(|(old_cand, mut sel)| {
-                    if let Some(new_idx) = category
-                        .candidates
-                        .iter()
-                        .position(|c| c.source_path == old_cand.source_path)
-                    {
-                        sel.candidate = new_idx;
-                        sel.source_missing = false;
-                        // Only reload disk text when user has NOT customized this module.
-                        if !sel.customized && !sel.dirty {
-                            sel.editor = None;
-                            sel._changes = None;
+                let mut selected = None;
+                let mut inspected = None;
+                if let Some(old) = previous.remove(&category.id) {
+                    for (idx, mut file) in old.category.candidates.into_iter().enumerate() {
+                        let was_selected = old.selected == Some(idx);
+                        let was_inspected = old.inspected == Some(idx);
+                        let keep = was_selected || self.drafts.contains_key(&file.source_path);
+                        if !keep && !was_inspected {
+                            continue;
                         }
-                    } else {
-                        let new_idx = category.candidates.len();
-                        category.candidates.push(old_cand);
-                        sel.candidate = new_idx;
-                        sel.source_missing = true;
-                        preserved_missing += 1;
+                        let mut pos = category
+                            .candidates
+                            .iter()
+                            .position(|c| c.source_path == file.source_path);
+                        if pos.is_none() && keep {
+                            file.missing = true;
+                            pos = Some(category.candidates.len());
+                            category.candidates.push(file);
+                            missing += 1;
+                        }
+                        if was_selected {
+                            selected = pos;
+                        }
+                        if was_inspected {
+                            inspected = pos;
+                        }
                     }
-                    sel
-                });
-
-                let inspected = inspected_path
-                    .and_then(|p| category.candidates.iter().position(|c| c.source_path == p))
-                    .or_else(|| selected.as_ref().map(|s| s.candidate))
+                }
+                let inspected = inspected
+                    .or(selected)
                     .or_else(|| (!category.candidates.is_empty()).then_some(0));
-
                 Slot {
                     category,
                     inspected,
@@ -640,27 +614,6 @@ impl Studio {
                 }
             })
             .collect();
-
-        // Keep selected modules even if their entire folder disappeared.
-        for (id, prev) in prev_map {
-            if let Some((old_cand, mut sel)) = prev.selected {
-                let (tag, subtitle, is_core) = prev.category_meta;
-                sel.candidate = 0;
-                sel.source_missing = true;
-                preserved_missing += 1;
-                self.slots.push(Slot {
-                    category: config::ModuleCategory {
-                        id,
-                        tag,
-                        subtitle,
-                        is_core,
-                        candidates: vec![old_cand],
-                    },
-                    inspected: Some(0),
-                    selected: Some(sel),
-                });
-            }
-        }
 
         self.active = active_id
             .and_then(|id| self.slots.iter().position(|s| s.category.id == id))
@@ -670,19 +623,10 @@ impl Studio {
                     .position(|s| !s.category.candidates.is_empty())
             })
             .unwrap_or(0);
-
-        if let Some(slot) = self.slots.get(self.active) {
-            let viewing_selected = slot
-                .selected
-                .as_ref()
-                .is_some_and(|s| slot.inspected == Some(s.candidate) && s.editor.is_some());
-            if !viewing_selected && self.view_mode == ViewMode::RawEdit {
-                self.view_mode = ViewMode::Sections;
-            }
-        } else {
-            self.view_mode = ViewMode::Sections;
-        }
-        preserved_missing
+        // The old editor may refer to a different on-disk version.
+        self.editor = None;
+        self.view_mode = ViewMode::Sections;
+        missing
     }
 
     fn apply_refreshed_library(
@@ -697,8 +641,8 @@ impl Studio {
         self.reset_default_folds(cx);
 
         if self.preview.is_some() {
-            if self.empty_selected_modules(cx).is_empty() {
-                self.preview = self.combined(cx).map(|text| make_editor(text, window, cx));
+            if self.empty_selected_modules().is_empty() {
+                self.preview = self.combined().map(|text| make_editor(text, window, cx));
             } else {
                 self.preview = None;
             }
@@ -707,7 +651,7 @@ impl Studio {
         let mut notes = Vec::new();
         if preserved_missing > 0 {
             notes.push(format!(
-                "{preserved_missing} 个模块源不可用，已保留选中和当前内容"
+                "{preserved_missing} 个源文件不可用，已保留选用状态和草稿"
             ));
         }
         if warn_count > 0 {
@@ -725,6 +669,7 @@ impl Studio {
         if module_idx >= self.slots.len() {
             return;
         }
+        self.editor = None;
         self.active = module_idx;
         self.preview = None;
         self.view_mode = ViewMode::Sections;
@@ -740,160 +685,61 @@ impl Studio {
             return;
         }
         slot.inspected = Some(cand_idx);
-        let is_selected = slot
-            .selected
-            .as_ref()
-            .is_some_and(|s| s.candidate == cand_idx);
-        if !is_selected && self.view_mode == ViewMode::RawEdit {
-            self.view_mode = ViewMode::Sections;
-        }
+        self.view_mode = ViewMode::Sections;
+        self.editor = None;
         self.reset_default_folds(cx);
         cx.notify();
     }
 
-    fn toggle_select(&mut self, cand_idx: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let active = self.active;
-        let Some(slot) = self.slots.get(active) else {
+    fn select_file(&mut self, index: Option<usize>) {
+        let Some(slot) = self.slots.get_mut(self.active) else {
             return;
         };
-        let already = slot
-            .selected
-            .as_ref()
-            .is_some_and(|s| s.candidate == cand_idx);
-        let is_dirty = slot.selected.as_ref().is_some_and(|s| s.dirty);
-
-        if already {
-            if is_dirty {
-                self.confirm_async(
-                    "取消选用将放弃该模块未保存的修改，是否继续？",
-                    Some("如需保留本次修改，可先按 Ctrl+S 导出 robot.ini。"),
-                    "放弃并取消选用",
-                    window,
-                    cx,
-                    move |this, _, cx| {
-                        this.clear_selection_unchecked(active, cx);
-                    },
-                );
-            } else {
-                self.clear_selection_unchecked(active, cx);
+        if let Some(idx) = index {
+            let Some(file) = slot.category.candidates.get(idx) else {
+                return;
+            };
+            if file.missing && slot.selected != index {
+                self.status = "源文件不可用，恢复后请刷新目录再选用".into();
+                return;
             }
-            return;
         }
-
-        if is_dirty {
-            self.confirm_async(
-                "切换选用来源将放弃该模块未保存的修改，是否继续？",
-                Some("如需保留本次修改，可先按 Ctrl+S 导出 robot.ini。"),
-                "放弃并切换",
-                window,
-                cx,
-                move |this, _, cx| {
-                    this.select_candidate_unchecked(active, cand_idx, cx);
-                },
-            );
-        } else {
-            self.select_candidate_unchecked(active, cand_idx, cx);
+        let previous = slot.inspected;
+        slot.selected = index;
+        if index.is_some() {
+            slot.inspected = index;
         }
-    }
-
-    fn select_candidate_unchecked(
-        &mut self,
-        slot_idx: usize,
-        cand_idx: usize,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(slot) = self.slots.get_mut(slot_idx) else {
-            return;
-        };
-        if cand_idx >= slot.category.candidates.len()
-            || slot
-                .selected
-                .as_ref()
-                .is_some_and(|sel| sel.candidate == cand_idx)
+        if previous != slot.inspected
+            || (index.is_none() && slot.inspected_file().is_some_and(|c| c.missing))
         {
-            return;
-        }
-        let prev_inspected = slot.inspected;
-        slot.clear_selection();
-        slot.selected = Some(Selection::clean(cand_idx));
-        let inspect_changed = prev_inspected != Some(cand_idx);
-        slot.inspected = Some(cand_idx);
-        if slot_idx == self.active {
+            self.editor = None;
             self.view_mode = ViewMode::Sections;
-            if inspect_changed {
-                self.reset_default_folds(cx);
-            }
         }
+        slot.prune_cache(&self.drafts);
         self.status.clear();
-        cx.notify();
     }
 
-    fn clear_selection_unchecked(&mut self, slot_idx: usize, cx: &mut Context<Self>) {
-        let Some(slot) = self.slots.get_mut(slot_idx) else {
-            return;
-        };
-        let inspected = slot.inspected;
-        slot.clear_selection();
-        if slot_idx == self.active {
-            self.view_mode = ViewMode::Sections;
-            if slot.inspected != inspected {
-                self.reset_default_folds(cx);
-            }
-        }
-        self.status.clear();
-        cx.notify();
-    }
-
-    fn clear_active_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let active = self.active;
-        let is_dirty = self
+    fn toggle_select(&mut self, cand_idx: usize, _window: &mut Window, cx: &mut Context<Self>) {
+        let already = self
             .slots
-            .get(active)
-            .and_then(|s| s.selected.as_ref())
-            .is_some_and(|s| s.dirty);
-        if is_dirty {
-            self.confirm_async(
-                "取消选用将放弃该模块未保存的修改，是否继续？",
-                Some("如需保留本次修改，可先按 Ctrl+S 导出 robot.ini。"),
-                "放弃并取消选用",
-                window,
-                cx,
-                move |this, _, cx| {
-                    this.clear_selection_unchecked(active, cx);
-                },
-            );
-        } else {
-            self.clear_selection_unchecked(active, cx);
-        }
+            .get(self.active)
+            .is_some_and(|s| s.selected == Some(cand_idx));
+        self.select_file((!already).then_some(cand_idx));
+        self.reset_default_folds(cx);
+        cx.notify();
+    }
+
+    fn clear_active_selection(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.select_file(None);
+        self.reset_default_folds(cx);
+        cx.notify();
     }
 
     fn apply_source_to_all(
         &mut self,
         source_path: PathBuf,
         source_name: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.has_modifications() {
-            self.confirm_async(
-                "套用全模块将放弃当前未保存的修改，是否继续？",
-                Some("如需保留本次修改，可先按 Ctrl+S 导出 robot.ini。"),
-                "放弃并套用",
-                window,
-                cx,
-                move |this, _, cx| {
-                    this.apply_source_to_all_unchecked(source_path, source_name, cx);
-                },
-            );
-        } else {
-            self.apply_source_to_all_unchecked(source_path, source_name, cx);
-        }
-    }
-
-    fn apply_source_to_all_unchecked(
-        &mut self,
-        source_path: PathBuf,
-        source_name: String,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !self.source_files.contains(&source_path) {
@@ -901,20 +747,20 @@ impl Studio {
             cx.notify();
             return;
         }
-        let mut applied = 0usize;
+        let mut applied = 0;
         for slot in &mut self.slots {
-            slot.clear_selection();
-            if let Some(pos) = slot
+            slot.selected = slot
                 .category
                 .candidates
                 .iter()
-                .position(|c| c.source_path == source_path)
-            {
-                slot.selected = Some(Selection::clean(pos));
-                slot.inspected = Some(pos);
+                .position(|c| !c.missing && c.source_path == source_path);
+            if slot.selected.is_some() {
+                slot.inspected = slot.selected;
                 applied += 1;
             }
+            slot.prune_cache(&self.drafts);
         }
+        self.editor = None;
         self.preview = None;
         self.view_mode = ViewMode::Sections;
         self.reset_default_folds(cx);
@@ -922,142 +768,257 @@ impl Studio {
         cx.notify();
     }
 
-    fn enter_raw_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let active = self.active;
-        let Some(slot) = self.slots.get(active) else {
-            return;
-        };
-        let Some(cand_idx) = slot.inspected else {
-            return;
-        };
-        let same_selected = slot
-            .selected
-            .as_ref()
-            .is_some_and(|s| s.candidate == cand_idx);
-        let is_dirty = slot.selected.as_ref().is_some_and(|s| s.dirty);
+    fn current(&self) -> Option<&config::Candidate> {
+        self.slots.get(self.active)?.inspected_file()
+    }
 
-        if !same_selected && is_dirty {
-            self.confirm_async(
-                "编辑当前来源将替换该模块未保存的修改，是否继续？",
-                Some("如需保留此前修改，可先按 Ctrl+S 导出 robot.ini。"),
-                "替换并编辑",
-                window,
-                cx,
-                move |this, window, cx| {
-                    this.enter_raw_edit_unchecked(active, cand_idx, window, cx);
+    fn file_text(&self, file: &config::Candidate) -> String {
+        if let Some(edit) = self.drafts.get(&file.source_path) {
+            edit.text.clone()
+        } else if let Some(original) = &file.original {
+            storage::editor_text(original)
+        } else {
+            file.text()
+        }
+    }
+
+    fn record_edit(&mut self, path: &Path, text: String) {
+        let Some(file) = self
+            .slots
+            .get(self.active)
+            .and_then(Slot::inspected_file)
+            .filter(|f| f.source_path == path)
+        else {
+            return;
+        };
+        let Some(original) = &file.original else {
+            return;
+        };
+        if storage::editor_text(original) == text {
+            self.drafts.remove(path);
+        } else if let Some(draft) = self.drafts.get_mut(path) {
+            draft.text = text;
+        } else {
+            self.drafts.insert(
+                path.to_owned(),
+                Draft {
+                    base: original.clone(),
+                    text,
                 },
             );
-        } else {
-            self.enter_raw_edit_unchecked(active, cand_idx, window, cx);
         }
+        self.edit_revision += 1;
+        self.status.clear();
     }
 
-    fn mark_edited(&mut self, module_id: &str) {
-        if let Some(sel) = self
-            .slots
-            .iter_mut()
-            .find(|s| s.category.id == module_id)
-            .and_then(|s| s.selected.as_mut())
-        {
-            self.edit_revision += 1;
-            sel.customized = true;
-            sel.dirty = true;
-            self.status.clear();
-        }
-    }
-
-    fn enter_raw_edit_unchecked(
-        &mut self,
-        slot_idx: usize,
-        cand_idx: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(slot) = self.slots.get_mut(slot_idx) else {
+    fn enter_raw_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(file) = self.current() else {
             return;
         };
-        if cand_idx >= slot.category.candidates.len() {
+        if file.original.is_none() || self.view_mode == ViewMode::RawEdit {
             return;
         }
-        let module_id = slot.category.id.clone();
-
-        let same_selected = slot
-            .selected
-            .as_ref()
-            .is_some_and(|s| s.candidate == cand_idx);
-        if !same_selected {
-            slot.clear_selection();
-            slot.selected = Some(Selection::clean(cand_idx));
-        }
-
-        let needs_editor = slot.selected.as_ref().is_some_and(|s| s.editor.is_none());
-        if needs_editor {
-            let text = slot.category.candidates[cand_idx].text();
-            let editor = make_editor(text, window, cx);
-            let sub = cx.subscribe(&editor, move |this, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.mark_edited(&module_id);
-                    cx.notify();
-                }
-            });
-            if let Some(sel) = slot.selected.as_mut() {
-                sel.editor = Some(editor);
-                sel._changes = Some(sub);
+        let path = file.source_path.clone();
+        let editor = make_editor(self.file_text(file), window, cx);
+        let sub = cx.subscribe(&editor, move |this, editor, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.record_edit(&path, editor.read(cx).text().to_string());
+                cx.notify();
             }
-        }
-
-        self.active = slot_idx;
+        });
+        self.editor = Some((editor, sub));
         self.view_mode = ViewMode::RawEdit;
         cx.notify();
     }
 
-    fn revert_active_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let active = self.active;
-        let Some(slot) = self.slots.get_mut(active) else {
+    fn undo_file(&mut self) {
+        let Some(file) = self.current() else {
             return;
         };
-        let module_id = slot.category.id.clone();
-        let Some(sel) = slot.selected.as_mut() else {
-            return;
-        };
-        if sel.source_missing {
-            return;
-        }
-        let cand_idx = sel.candidate;
-        let text = slot.category.candidates[cand_idx].text();
-        let editor = make_editor(text, window, cx);
-        let sub = cx.subscribe(&editor, move |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.mark_edited(&module_id);
-                cx.notify();
-            }
-        });
-        sel.editor = Some(editor);
-        sel._changes = Some(sub);
-        sel.customized = false;
-        sel.dirty = false;
-        self.status = "已还原该模块为源 INI 内容".into();
-        cx.notify();
+        let path = file.source_path.clone();
+        self.drafts.remove(&path);
+        self.slots[self.active].prune_cache(&self.drafts);
+        self.edit_revision += 1;
+        self.view_mode = ViewMode::Sections;
+        self.editor = None;
+        self.status = "已撤销当前文件未保存的修改".into();
     }
 
-    fn empty_selected_modules(&self, cx: &App) -> Vec<String> {
+    fn write_module(&mut self, path: &Path, reset: bool) -> std::io::Result<()> {
+        let file = self
+            .slots
+            .iter_mut()
+            .flat_map(|s| &mut s.category.candidates)
+            .find(|c| c.source_path == path && c.original.is_some())
+            .ok_or_else(|| std::io::Error::other("只能保存独立模块 INI"))?;
+        if file.missing {
+            return Err(std::io::Error::other("源文件不可用，请刷新或另存副本"));
+        }
+        let (expected, edit) = if reset {
+            (file.original.as_deref().unwrap(), None)
+        } else {
+            let Some(draft) = self.drafts.get(path) else {
+                return Ok(());
+            };
+            (draft.base.as_str(), Some(draft.text.as_str()))
+        };
+        let text = storage::update_module(&self.root, path, expected, edit)?;
+        file.sections = config::parse_sections(&text);
+        file.original = Some(text);
+        file.has_backup = true;
+        self.drafts.remove(path);
+        self.edit_revision += 1;
+        // A pending scan may contain the version that was just replaced.
+        self.scan_gen += 1;
+        self.scanning = false;
+        Ok(())
+    }
+
+    fn save_all(&mut self) -> bool {
+        let mut paths: Vec<_> = self.drafts.keys().cloned().collect();
+        paths.sort();
+        for path in paths {
+            if let Err(err) = self.write_module(&path, false) {
+                self.status = format!(
+                    "保存失败 · {} · {err}（还有 {} 份未保存）",
+                    clean_display_path(&path),
+                    self.drafts.len()
+                );
+                return false;
+            }
+        }
+        self.status = "已保存全部修改".into();
+        true
+    }
+
+    fn save_current(&mut self) {
+        let Some(file) = self.current() else {
+            self.status = "请先打开模块 INI".into();
+            return;
+        };
+        let path = file.source_path.clone();
+        if file.original.is_none() {
+            self.status = "整机库只读，请使用导出 robot.ini".into();
+        } else if !self.drafts.contains_key(&path) {
+            self.status = "当前文件没有未保存的修改".into();
+        } else {
+            self.status = match self.write_module(&path, false) {
+                Ok(()) => format!("已保存 → {}", clean_display_path(&path)),
+                Err(err) => format!("保存失败 · {err}"),
+            };
+        }
+    }
+
+    fn reset_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(file) = self.current().filter(|f| f.has_backup && !f.missing) else {
+            return;
+        };
+        let path = file.source_path.clone();
+        let rev = self.edit_revision;
+        let generation = self.scan_gen;
+        self.confirm_async(
+            "重置当前 INI？",
+            Some(&format!(
+                "将用首次保存前的备份覆盖 {}，并放弃该文件的未保存修改。",
+                clean_display_path(&path)
+            )),
+            "重置",
+            window,
+            cx,
+            move |this, _, cx| {
+                if rev != this.edit_revision
+                    || generation != this.scan_gen
+                    || !this.current().is_some_and(|f| f.source_path == path)
+                {
+                    this.status = "当前文件已变化，请重新确认重置".into();
+                } else {
+                    match this.write_module(&path, true) {
+                        Ok(()) => {
+                            this.editor = None;
+                            this.view_mode = ViewMode::Sections;
+                            this.reset_default_folds(cx);
+                            this.status = "已恢复首次保存前的原文件".into();
+                        }
+                        Err(err) => this.status = format!("重置失败 · {err}"),
+                    }
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    fn save_copy(&mut self, path: PathBuf) -> std::io::Result<()> {
+        let file = self
+            .current()
+            .ok_or_else(|| std::io::Error::other("未打开文件"))?;
+        let original = file
+            .original
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("整机库只读"))?;
+        let text = storage::module_text(original, &self.file_text(file))?;
+        if self
+            .canonical_sources
+            .contains(&config::template_path_key(&path)?)
+        {
+            return Err(std::io::Error::other("请另选路径，不能覆盖库中的模板"));
+        }
+        storage::write_output(&path, text.as_bytes())?;
+        self.status = format!(
+            "已另存副本，当前文件保持不变 → {}",
+            clean_display_path(&path)
+        );
+        Ok(())
+    }
+
+    fn prompt_copy(&mut self, cx: &mut Context<Self>) {
+        let Some(file) = self.current().filter(|f| f.original.is_some()) else {
+            self.status = "整机库只读，请使用导出 robot.ini".into();
+            cx.notify();
+            return;
+        };
+        let source = file.source_path.clone();
+        let rev = self.edit_revision;
+        let generation = self.scan_gen;
+        let name = format!(
+            "{}-副本.ini",
+            source.file_stem().unwrap_or_default().to_string_lossy()
+        );
+        let rx = cx.prompt_for_new_path(source.parent().unwrap_or(&self.root), Some(&name));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(path))) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.edit_revision != rev
+                    || this.scan_gen != generation
+                    || !this.current().is_some_and(|f| f.source_path == source)
+                {
+                    this.status = "当前文件已变化，请重新另存".into();
+                } else if let Err(err) = this.save_copy(path) {
+                    this.status = format!("另存失败 · {err}");
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn empty_selected_modules(&self) -> Vec<String> {
         self.slots
             .iter()
             .filter_map(|slot| {
-                let text = slot.selected_text(cx)?;
-                config::parse_sections(&text)
-                    .is_empty()
-                    .then(|| slot.category.id.clone())
+                let text = self.file_text(slot.selected_file()?);
+                (!storage::valid_module(&text)).then(|| slot.category.id.clone())
             })
             .collect()
     }
 
-    fn combined(&self, cx: &App) -> Option<String> {
+    fn combined(&self) -> Option<String> {
         let items: Vec<(&str, String)> = self
             .slots
             .iter()
             .filter_map(|slot| {
-                let text = slot.selected_text(cx)?;
+                let text = self.file_text(slot.selected_file()?);
                 (!text.trim().is_empty()).then_some((slot.category.id.as_str(), text))
             })
             .collect();
@@ -1078,7 +1039,7 @@ impl Studio {
             cx.notify();
             return None;
         }
-        let empty = self.empty_selected_modules(cx);
+        let empty = self.empty_selected_modules();
         if !empty.is_empty() {
             let names = empty.join("、");
             let msg = format!("{names} 模块的配置内容为空或缺少 [Section] 节");
@@ -1092,7 +1053,7 @@ impl Studio {
             cx.notify();
             return None;
         }
-        self.combined(cx)
+        self.combined()
     }
 
     fn toggle_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1106,6 +1067,11 @@ impl Studio {
     }
 
     fn quick_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.preview.is_none() {
+            self.save_current();
+            cx.notify();
+            return;
+        }
         let Some(text) = self.validate_and_combine(window, cx) else {
             return;
         };
@@ -1141,8 +1107,8 @@ impl Studio {
             };
             let _ = this.update(cx, |this, cx| {
                 if this.root != root
-                    || !this.empty_selected_modules(cx).is_empty()
-                    || this.combined(cx).as_ref() != Some(&text)
+                    || !this.empty_selected_modules().is_empty()
+                    || this.combined().as_ref() != Some(&text)
                 {
                     this.status = "选择保存路径期间配置发生变化，请重新导出".into();
                 } else {
@@ -1163,19 +1129,15 @@ impl Studio {
             self.status = "不能覆盖扫描库中的源 INI 文件，请另选保存路径".into();
             return;
         }
-        if let Err(err) = fs::write(&path, config::to_linux_ini_bytes(&text)) {
+        if let Err(err) = storage::write_output(&path, &config::to_linux_ini_bytes(&text)) {
             self.status = format!("保存失败 · {err}");
             return;
         }
-        let mut used_cache = false;
-        for sel in self
+        let used_cache = self
             .slots
-            .iter_mut()
-            .filter_map(|slot| slot.selected.as_mut())
-        {
-            sel.dirty = false;
-            used_cache |= sel.source_missing;
-        }
+            .iter()
+            .filter_map(Slot::selected_file)
+            .any(|file| file.missing);
         let note = if used_cache {
             "含缓存模块，源模板未修改"
         } else {
@@ -1231,15 +1193,18 @@ impl Studio {
 
     fn sidebar_item(&self, idx: usize, slot: &Slot, cx: &Context<Self>) -> impl IntoElement {
         let active = self.active == idx && self.preview.is_none();
-        let selected = slot.selected.as_ref();
-        let is_blank = slot.is_selected_blank(cx);
+        let selected = slot.selected_file();
+        let is_blank = selected.is_some_and(|c| {
+            self.drafts
+                .get(&c.source_path)
+                .is_some_and(|d| d.text.trim().is_empty())
+        });
         let cand_count = slot.category.candidates.len();
         let sub_text = if is_blank {
             "内容为空".into()
         } else {
             selected
-                .and_then(|_| slot.selected_name())
-                .map(|n| short_name(n).to_string())
+                .map(|file| short_name(&file.source_name).to_string())
                 .unwrap_or_else(|| {
                     if cand_count == 0 {
                         "库中无此模块".into()
@@ -1325,13 +1290,19 @@ impl Studio {
                 row()
                     .flex_none()
                     .gap_1()
-                    .when(selected.is_some_and(|s| s.dirty), |r| {
-                        r.child(
-                            div()
-                                .text_color(rgb(ACCENT))
-                                .child(icon(IconName::Asterisk, 12.)),
-                        )
-                    })
+                    .when(
+                        slot.category
+                            .candidates
+                            .iter()
+                            .any(|c| self.drafts.contains_key(&c.source_path)),
+                        |r| {
+                            r.child(
+                                div()
+                                    .text_color(rgb(ACCENT))
+                                    .child(icon(IconName::Asterisk, 12.)),
+                            )
+                        },
+                    )
                     .child(
                         div()
                             .text_xs()
@@ -1536,7 +1507,7 @@ impl Studio {
                     .text_color(rgb(0xffffff))
                     .bg(rgb(if has_selection { ACCENT } else { 0xc9cdd4 }))
                     .child(icon(IconName::ArrowDown, 14.))
-                    .child("另存为 robot.ini")
+                    .child("导出 robot.ini")
                     .when(has_selection, |b| {
                         b.cursor_pointer()
                             .hover(|s| s.bg(rgb(ACCENT_HOVER)))
@@ -1624,20 +1595,9 @@ impl Studio {
                             .enumerate()
                             .map(|(i, cand)| {
                                 let inspected = slot.inspected == Some(i);
-                                let selected =
-                                    slot.selected.as_ref().is_some_and(|s| s.candidate == i);
-                                let is_dirty = slot
-                                    .selected
-                                    .as_ref()
-                                    .is_some_and(|s| s.candidate == i && s.dirty);
-                                let is_customized = slot
-                                    .selected
-                                    .as_ref()
-                                    .is_some_and(|s| s.candidate == i && s.customized);
-                                let is_missing = slot
-                                    .selected
-                                    .as_ref()
-                                    .is_some_and(|s| s.candidate == i && s.source_missing);
+                                let selected = slot.selected == Some(i);
+                                let is_dirty = self.drafts.contains_key(&cand.source_path);
+                                let is_missing = cand.missing;
 
                                 row()
                                     .id(("cand", i))
@@ -1722,13 +1682,6 @@ impl Studio {
                                                             div()
                                                                 .text_color(rgb(ACCENT))
                                                                 .child("未保存"),
-                                                        )
-                                                    })
-                                                    .when(!is_dirty && is_customized, |r| {
-                                                        r.child(
-                                                            div()
-                                                                .text_color(rgb(MUTED))
-                                                                .child("已修改"),
                                                         )
                                                     }),
                                             ),
@@ -1825,6 +1778,70 @@ impl Studio {
             })
     }
 
+    fn file_actions(&self, file: &config::Candidate, dirty: bool, cx: &Context<Self>) -> Div {
+        let bar = row()
+            .h(px(42.))
+            .flex_none()
+            .gap_2()
+            .px_3()
+            .bg(rgb(PANEL_BG))
+            .border_t_1()
+            .border_color(rgb(BORDER))
+            .text_xs();
+        if file.original.is_none() {
+            return bar
+                .text_color(rgb(MUTED))
+                .child("整机配置只读 · 可选用模块并导出 robot.ini");
+        }
+        let can_reset = file.has_backup && !file.missing;
+        let can_save = dirty && !file.missing;
+        let button = |id: &'static str, label: &'static str, enabled: bool| {
+            div()
+                .id(id)
+                .flex_none()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(rgb(CODE_BG))
+                .text_color(rgb(if enabled { INK } else { FAINT }))
+                .child(label)
+                .when(enabled, |b| {
+                    b.cursor_pointer().hover(|s| s.bg(rgb(ROW_HOVER)))
+                })
+        };
+        bar.child(
+            button("reset-file", "重置", can_reset).when(can_reset, |b| {
+                b.on_click(cx.listener(|this, _, window, cx| this.reset_current(window, cx)))
+            }),
+        )
+        .when(dirty, |r| {
+            r.child(div().text_color(rgb(ACCENT)).child("● 未保存"))
+        })
+        .child(div().flex_1().min_w_0())
+        .child(button("undo-file", "撤销修改", dirty).when(dirty, |b| {
+            b.on_click(cx.listener(|this, _, _, cx| {
+                this.undo_file();
+                this.reset_default_folds(cx);
+                cx.notify();
+            }))
+        }))
+        .child(
+            button("copy-file", "另存为", true)
+                .on_click(cx.listener(|this, _, _, cx| this.prompt_copy(cx))),
+        )
+        .child(
+            button("save-file", "保存 · Ctrl+S", can_save).when(can_save, |b| {
+                b.bg(rgb(ACCENT))
+                    .text_color(rgb(0xffffff))
+                    .hover(|s| s.bg(rgb(ACCENT_HOVER)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.save_current();
+                        cx.notify();
+                    }))
+            }),
+        )
+    }
+
     fn inspector(&self, slot: &Slot, cx: &Context<Self>) -> Div {
         let Some(cand_idx) = slot.inspected else {
             return column()
@@ -1836,31 +1853,15 @@ impl Studio {
                 .child("选择左侧 INI 文件以展开阅读或选用");
         };
         let cand = &slot.category.candidates[cand_idx];
-        let is_selected = slot
-            .selected
-            .as_ref()
-            .is_some_and(|s| s.candidate == cand_idx);
-        let is_dirty = slot
-            .selected
-            .as_ref()
-            .is_some_and(|s| s.candidate == cand_idx && s.dirty);
-        let is_customized = slot
-            .selected
-            .as_ref()
-            .is_some_and(|s| s.candidate == cand_idx && s.customized);
-        let is_missing = slot
-            .selected
-            .as_ref()
-            .is_some_and(|s| s.candidate == cand_idx && s.source_missing);
+        let is_selected = slot.selected == Some(cand_idx);
+        let is_dirty = self.drafts.contains_key(&cand.source_path);
+        let is_missing = cand.missing;
+        let editable = cand.original.is_some();
 
         // Only parse sections in Sections view; skip parsing completely during RawEdit typing!
         let sections: Vec<config::IniSection> = if self.view_mode == ViewMode::Sections {
-            if is_selected {
-                if let Some(editor) = slot.selected.as_ref().and_then(|s| s.editor.as_ref()) {
-                    config::parse_sections(&editor.read(cx).value())
-                } else {
-                    cand.sections.clone()
-                }
+            if let Some(draft) = self.drafts.get(&cand.source_path) {
+                config::parse_sections(&draft.text)
             } else {
                 cand.sections.clone()
             }
@@ -1910,49 +1911,7 @@ impl Studio {
                                 .bg(rgb(ACCENT_SOFT))
                                 .text_xs()
                                 .text_color(rgb(ACCENT_TEXT_SOFT))
-                                .child("源不可用 · 使用缓存"),
-                        )
-                    })
-                    .when(is_dirty, |h| {
-                        h.child(
-                            div()
-                                .px_2()
-                                .py(px(2.))
-                                .rounded_md()
-                                .bg(rgb(ACCENT_SOFT))
-                                .text_xs()
-                                .text_color(rgb(ACCENT_TEXT_SOFT))
-                                .child("未导出 · Ctrl+S"),
-                        )
-                    })
-                    .when(!is_dirty && is_customized, |h| {
-                        h.child(
-                            div()
-                                .px_2()
-                                .py(px(2.))
-                                .rounded_md()
-                                .bg(rgb(CODE_BG))
-                                .text_xs()
-                                .text_color(rgb(MUTED))
-                                .child("已修改（已导出）"),
-                        )
-                    })
-                    .when(is_customized && !is_missing, |h| {
-                        h.child(
-                            div()
-                                .id("revert-btn")
-                                .cursor_pointer()
-                                .px_2()
-                                .py(px(3.))
-                                .rounded_md()
-                                .bg(rgb(CODE_BG))
-                                .text_xs()
-                                .text_color(rgb(MUTED))
-                                .hover(|s| s.bg(rgb(ROW_HOVER)).text_color(rgb(INK)))
-                                .child("还原原文")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.revert_active_edits(window, cx);
-                                })),
+                                .child("源不可用"),
                         )
                     })
                     .when(
@@ -1988,56 +1947,60 @@ impl Studio {
                         },
                     )
                     // Mode switcher: 折叠阅读 / 文本编辑
-                    .child(
-                        row()
-                            .p(px(2.))
-                            .rounded_md()
-                            .bg(rgb(CODE_BG))
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .id("mode-sections")
-                                    .cursor_pointer()
-                                    .px_2()
-                                    .py(px(2.))
-                                    .rounded(px(4.))
-                                    .text_xs()
-                                    .when(self.view_mode == ViewMode::Sections, |b| {
-                                        b.bg(rgb(PANEL_BG))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(INK))
-                                    })
-                                    .when(self.view_mode != ViewMode::Sections, |b| {
-                                        b.text_color(rgb(MUTED))
-                                    })
-                                    .child("折叠阅读")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.view_mode = ViewMode::Sections;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .id("mode-edit")
-                                    .cursor_pointer()
-                                    .px_2()
-                                    .py(px(2.))
-                                    .rounded(px(4.))
-                                    .text_xs()
-                                    .when(self.view_mode == ViewMode::RawEdit, |b| {
-                                        b.bg(rgb(PANEL_BG))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(INK))
-                                    })
-                                    .when(self.view_mode != ViewMode::RawEdit, |b| {
-                                        b.text_color(rgb(MUTED))
-                                    })
-                                    .child("文本编辑")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.enter_raw_edit(window, cx);
-                                    })),
-                            ),
-                    )
+                    .when(editable, |h| {
+                        h.child(
+                            row()
+                                .p(px(2.))
+                                .rounded_md()
+                                .bg(rgb(CODE_BG))
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .id("mode-sections")
+                                        .cursor_pointer()
+                                        .px_2()
+                                        .py(px(2.))
+                                        .rounded(px(4.))
+                                        .text_xs()
+                                        .when(self.view_mode == ViewMode::Sections, |b| {
+                                            b.bg(rgb(PANEL_BG))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(INK))
+                                        })
+                                        .when(self.view_mode != ViewMode::Sections, |b| {
+                                            b.text_color(rgb(MUTED))
+                                        })
+                                        .child("折叠阅读")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.view_mode = ViewMode::Sections;
+                                            this.editor = None;
+                                            this.reset_default_folds(cx);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id("mode-edit")
+                                        .cursor_pointer()
+                                        .px_2()
+                                        .py(px(2.))
+                                        .rounded(px(4.))
+                                        .text_xs()
+                                        .when(self.view_mode == ViewMode::RawEdit, |b| {
+                                            b.bg(rgb(PANEL_BG))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(INK))
+                                        })
+                                        .when(self.view_mode != ViewMode::RawEdit, |b| {
+                                            b.text_color(rgb(MUTED))
+                                        })
+                                        .child("文本编辑")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.enter_raw_edit(window, cx);
+                                        })),
+                                ),
+                        )
+                    })
                     .when(multi_modules && !is_missing, |h| {
                         h.child(
                             div()
@@ -2087,7 +2050,7 @@ impl Studio {
                                     .bg(rgb(PANEL_BG))
                                     .text_color(rgb(ACCENT_TEXT_SOFT))
                                     .hover(|s| s.bg(rgb(ACCENT_SOFT)))
-                                    .child("选用此配置")
+                                    .child("选用")
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.toggle_select(cand_idx, window, cx);
@@ -2114,9 +2077,7 @@ impl Studio {
                             }))
                             .into_any_element(),
                         ViewMode::RawEdit => {
-                            if let Some(editor) =
-                                slot.selected.as_ref().and_then(|s| s.editor.as_ref())
-                            {
+                            if let Some((editor, _)) = &self.editor {
                                 div()
                                     .flex_1()
                                     .min_h_0()
@@ -2138,6 +2099,7 @@ impl Studio {
                     })
                     .child(zoom_scroll_capture(cx.entity().downgrade())),
             )
+            .child(self.file_actions(cand, is_dirty, cx))
     }
 
     fn preview_pane(&self, preview: &Entity<EditorState>, cx: &Context<Self>) -> Div {
@@ -2169,7 +2131,7 @@ impl Studio {
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(INK))
-                            .child("robot.ini · 合并预览"),
+                            .child("robot.ini · 合并预览 · Ctrl+S 导出"),
                     )
                     .child(
                         div()
@@ -2382,6 +2344,14 @@ impl Studio {
                             self.source_files.len()
                         ))
                     })
+                    .when(!self.drafts.is_empty(), |bar| {
+                        bar.child(
+                            div()
+                                .flex_none()
+                                .text_color(rgb(ACCENT))
+                                .child(format!("{} 份未保存", self.drafts.len())),
+                        )
+                    })
                     .child(div().flex_1().min_w_0().truncate().child(message))
                     .when(!self.slots.is_empty(), |bar| {
                         bar.child(
@@ -2492,19 +2462,38 @@ fn main() {
                 if studio.read(cx).force_close || !studio.read(cx).has_modifications() {
                     return true;
                 }
+                let revision = studio.read(cx).edit_revision;
                 let rx = window.prompt(
                     PromptLevel::Warning,
-                    "仍有未保存的修改，确定退出吗？",
-                    Some("退出后当前未导出的编辑将不会保留，源模板文件不受影响。"),
-                    &[PromptButton::ok("放弃并退出"), PromptButton::cancel("取消")],
+                    "退出前保存全部修改？",
+                    Some("放弃将丢失未保存的修改。已导出的 robot.ini 不受影响。"),
+                    &[
+                        PromptButton::ok("保存全部"),
+                        PromptButton::new("放弃并退出"),
+                        PromptButton::cancel("取消"),
+                    ],
                     cx,
                 );
                 window
                     .spawn(cx, async move |cx| {
-                        if rx.await == Ok(0) {
+                        if let Ok(choice @ (0 | 1)) = rx.await {
                             let _ = cx.update(|window, cx| {
-                                studio.update(cx, |s, _| s.force_close = true);
-                                window.remove_window();
+                                let close = studio.update(cx, |s, cx| {
+                                    if s.edit_revision != revision {
+                                        s.status = "文件已变化，请重新确认退出".into();
+                                        cx.notify();
+                                        return false;
+                                    }
+                                    if choice == 0 && !s.save_all() {
+                                        cx.notify();
+                                        return false;
+                                    }
+                                    s.force_close = true;
+                                    true
+                                });
+                                if close {
+                                    window.remove_window();
+                                }
                             });
                         }
                     })
@@ -2517,8 +2506,16 @@ fn main() {
                 if !ks.modifiers.control || ks.modifiers.alt {
                     return;
                 }
-                if !ks.modifiers.shift && ks.key.eq_ignore_ascii_case("s") {
-                    let _ = weak_keys.update(cx, |this, cx| this.quick_save(window, cx));
+                if ks.key.eq_ignore_ascii_case("s") {
+                    let _ = weak_keys.update(cx, |this, cx| {
+                        if !ks.modifiers.shift {
+                            this.quick_save(window, cx);
+                        } else if this.preview.is_some() {
+                            this.export(window, cx);
+                        } else {
+                            this.prompt_copy(cx);
+                        }
+                    });
                     cx.stop_propagation();
                     return;
                 }
@@ -2549,8 +2546,8 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{PathBuf, Selection, Studio, config, fs};
-    use std::io;
+    use super::{PathBuf, Studio, config};
+    use std::{fs, io};
 
     const ROBOT: &str = "[R.BASIC]\nName=Test\n";
 
@@ -2567,7 +2564,7 @@ mod tests {
         let lib = config::scan(&root)?;
         assert!(studio.apply_loaded_library(root, lib, 0));
         for slot in &mut studio.slots {
-            slot.selected = Some(Selection::clean(0));
+            slot.selected = Some(0);
         }
         Ok(studio)
     }
@@ -2587,18 +2584,18 @@ mod tests {
         assert_eq!(studio.refresh_slots(lib), 1);
         assert_eq!(studio.selected_count(), 2);
         let robot = &studio.slots[0];
-        assert!(robot.selected.as_ref().unwrap().source_missing);
+        assert!(robot.selected_file().unwrap().missing);
         assert_eq!(robot.category.candidates[0].source_path, source);
         drop(lock);
 
-        studio.mark_edited("Head");
+        studio.record_edit(&source, "[R.BASIC]\nName=Edited".into());
         studio.write_export(source.clone(), "merged".into());
         assert_eq!(fs::read_to_string(&source)?, ROBOT);
         assert!(studio.last_export_path.is_none());
         assert!(studio.has_modifications());
         assert_eq!(studio.refresh_slots(config::scan(&studio.root)?), 0);
         assert_eq!(studio.selected_count(), 2);
-        assert!(!studio.slots[0].selected.as_ref().unwrap().source_missing);
+        assert!(!studio.slots[0].selected_file().unwrap().missing);
         assert_eq!(studio.slots[0].category.candidates.len(), 1);
         fs::remove_dir_all(studio.root)
     }
@@ -2607,7 +2604,7 @@ mod tests {
     fn missing_template_stays_protected_and_cache_expires_on_deselect() -> io::Result<()> {
         let mut studio = selected_studio("missing")?;
         let source = studio.root.join("Robot/base.ini");
-        studio.mark_edited("Robot");
+        studio.record_edit(&source, "[R.BASIC]\nName=Edited".into());
         fs::remove_file(&source)?;
         fs::write(
             studio.root.join("Robot/other.ini"),
@@ -2626,8 +2623,11 @@ mod tests {
             studio.write_export(upper_case.clone(), "merged".into());
             assert!(!upper_case.exists());
         }
-        let slot = &mut studio.slots[0];
-        slot.clear_selection();
+        studio.select_file(None);
+        assert!(studio.has_modifications());
+        assert_eq!(studio.slots[0].category.candidates.len(), 2);
+        studio.undo_file();
+        let slot = &studio.slots[0];
         assert!(slot.selected.is_none());
         assert_eq!(slot.inspected, Some(0));
         assert_eq!(slot.category.candidates.len(), 1);
@@ -2638,10 +2638,11 @@ mod tests {
     #[test]
     fn edits_during_load_cancel_switch_even_if_already_dirty() -> io::Result<()> {
         let mut studio = selected_studio("switch")?;
-        studio.mark_edited("Head");
+        let source = studio.root.join("Robot/base.ini");
+        studio.record_edit(&source, "[R.BASIC]\nName=Draft".into());
         let before_scan = studio.edit_revision;
         let lib = config::scan(&studio.root)?;
-        studio.mark_edited("Head");
+        studio.record_edit(&source, "[R.BASIC]\nName=Edited".into());
         assert!(!studio.apply_loaded_library(PathBuf::from("other"), lib, before_scan));
         assert_eq!(studio.selected_count(), 2);
         assert!(studio.has_modifications());
