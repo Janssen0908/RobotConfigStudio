@@ -11,7 +11,6 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-use rfd::{MessageButtons, MessageDialog, MessageDialogResult};
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -125,6 +124,8 @@ struct Studio {
     list_width: f32,
     dragging: Option<DragSplit>,
     code_font_size: f32,
+    last_export_path: Option<PathBuf>,
+    force_close: bool,
 }
 
 impl Default for Studio {
@@ -142,17 +143,10 @@ impl Default for Studio {
             list_width: DEFAULT_LIST_W,
             dragging: None,
             code_font_size: DEFAULT_CODE_FONT,
+            last_export_path: None,
+            force_close: false,
         }
     }
-}
-
-fn confirm(message: &str) -> bool {
-    MessageDialog::new()
-        .set_title("Config Tool")
-        .set_description(message)
-        .set_buttons(MessageButtons::YesNo)
-        .show()
-        == MessageDialogResult::Yes
 }
 
 fn make_editor(text: String, window: &mut Window, cx: &mut App) -> Entity<EditorState> {
@@ -237,8 +231,50 @@ impl Studio {
             .any(|s| s.selected.as_ref().is_some_and(|d| d.modified))
     }
 
-    fn can_discard(&self) -> bool {
-        !self.has_modifications() || confirm("仍有未导出的编辑，确定放弃吗？")
+    fn confirm_async(
+        &mut self,
+        message: &str,
+        detail: Option<&str>,
+        ok_label: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_confirm: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let rx = window.prompt(
+            PromptLevel::Warning,
+            message,
+            detail,
+            &[PromptButton::ok(ok_label), PromptButton::cancel("取消")],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if rx.await == Ok(0) {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    on_confirm(this, window, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn alert_async(
+        &mut self,
+        message: &str,
+        detail: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = window.prompt(
+            PromptLevel::Critical,
+            message,
+            Some(detail),
+            &[PromptButton::ok("确定")],
+            cx,
+        );
+        cx.spawn_in(window, async move |_, _| {
+            let _ = rx.await;
+        })
+        .detach();
     }
 
     fn selected_count(&self) -> usize {
@@ -289,69 +325,86 @@ impl Studio {
             .map_or(0, |c| c.sections.len())
     }
 
-    fn pick_folder(&mut self, cx: &mut Context<Self>) {
+    fn pick_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
             prompt: Some("选择配置目录".into()),
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = receiver.await else {
                 return;
             };
             if let Some(root) = paths.into_iter().next() {
-                let _ = this.update(cx, |this, cx| {
-                    this.load(root, cx);
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.load(root, window, cx);
                 });
             }
         })
         .detach();
     }
 
-    fn load(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+    fn load(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         match config::scan(&root) {
             Ok(lib) => {
-                if !self.can_discard() {
-                    return;
-                }
-                let file_count = lib.source_files.len();
-                let module_count = lib.modules.len();
-                self.source_files = lib.source_files;
-                self.slots = lib
-                    .modules
-                    .into_iter()
-                    .map(|category| {
-                        let inspected = (!category.candidates.is_empty()).then_some(0);
-                        Slot {
-                            category,
-                            inspected,
-                            selected: None,
-                        }
-                    })
-                    .collect();
-                self.root = root;
-                self.active = self
-                    .slots
-                    .iter()
-                    .position(|s| !s.category.candidates.is_empty())
-                    .unwrap_or(0);
-                self.view_mode = ViewMode::Sections;
-                self.preview = None;
-                self.reset_default_folds(cx);
-                self.status = if lib.is_modular_dir {
-                    format!("已加载模块库：{module_count} 个模块目录，共 {file_count} 份部件配置")
+                if self.has_modifications() {
+                    self.confirm_async(
+                        "仍有未保存的修改，确定切换配置目录吗？",
+                        Some("切换后当前未保存的编辑将丢失，源模板文件不受影响。"),
+                        "放弃并切换",
+                        window,
+                        cx,
+                        move |this, _, cx| {
+                            this.apply_loaded_library(root, lib, cx);
+                        },
+                    );
                 } else {
-                    format!("已扫描 {file_count} 份 INI，拆分为 {module_count} 个模块分类")
-                };
+                    self.apply_loaded_library(root, lib, cx);
+                }
             }
             Err(err) => {
-                MessageDialog::new()
-                    .set_title("配置目录无法加载")
-                    .set_description(err.to_string())
-                    .show();
+                self.alert_async("配置目录无法加载", &err.to_string(), window, cx);
             }
         }
+    }
+
+    fn apply_loaded_library(
+        &mut self,
+        root: PathBuf,
+        lib: config::Library,
+        cx: &mut Context<Self>,
+    ) {
+        let file_count = lib.source_files.len();
+        let module_count = lib.modules.len();
+        self.source_files = lib.source_files;
+        self.slots = lib
+            .modules
+            .into_iter()
+            .map(|category| {
+                let inspected = (!category.candidates.is_empty()).then_some(0);
+                Slot {
+                    category,
+                    inspected,
+                    selected: None,
+                }
+            })
+            .collect();
+        self.root = root;
+        self.last_export_path = None;
+        self.active = self
+            .slots
+            .iter()
+            .position(|s| !s.category.candidates.is_empty())
+            .unwrap_or(0);
+        self.view_mode = ViewMode::Sections;
+        self.preview = None;
+        self.reset_default_folds(cx);
+        self.status = if lib.is_modular_dir {
+            format!("已加载模块库：{module_count} 个模块目录，共 {file_count} 份部件配置")
+        } else {
+            format!("已扫描 {file_count} 份 INI，拆分为 {module_count} 个模块分类")
+        };
         cx.notify();
     }
 
@@ -511,35 +564,63 @@ impl Studio {
         cx.notify();
     }
 
-    fn toggle_select(&mut self, cand_idx: usize, cx: &mut Context<Self>) {
-        let Some(slot) = self.slots.get_mut(self.active) else {
+    fn toggle_select(&mut self, cand_idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.active;
+        let Some(slot) = self.slots.get(active) else {
             return;
         };
         let already = slot
             .selected
             .as_ref()
             .is_some_and(|s| s.candidate == cand_idx);
+        let is_modified = slot.selected.as_ref().is_some_and(|s| s.modified);
+
         if already {
-            if slot.selected.as_ref().is_some_and(|s| s.modified)
-                && !confirm("取消选用将放弃该模块未导出的编辑，是否继续？")
-            {
-                return;
+            if is_modified {
+                self.confirm_async(
+                    "取消选用将放弃该模块未保存的修改，是否继续？",
+                    Some("如需保留本次修改，可先按 Ctrl+S 导出 robot.ini。"),
+                    "放弃并取消选用",
+                    window,
+                    cx,
+                    move |this, _, cx| {
+                        this.clear_selection_unchecked(active, cx);
+                    },
+                );
+            } else {
+                self.clear_selection_unchecked(active, cx);
             }
-            slot.selected = None;
-            if self.view_mode == ViewMode::RawEdit {
-                self.view_mode = ViewMode::Sections;
-            }
-            self.status.clear();
-            cx.notify();
             return;
         }
 
-        if slot.selected.as_ref().is_some_and(|s| s.modified)
-            && !confirm("切换选用来源会放弃该模块未导出的编辑，是否继续？")
-        {
+        if is_modified {
+            self.confirm_async(
+                "切换选用来源将放弃该模块未保存的修改，是否继续？",
+                Some("如需保留本次修改，可先按 Ctrl+S 导出 robot.ini。"),
+                "放弃并切换",
+                window,
+                cx,
+                move |this, _, cx| {
+                    this.select_candidate_unchecked(active, cand_idx, cx);
+                },
+            );
+        } else {
+            self.select_candidate_unchecked(active, cand_idx, cx);
+        }
+    }
+
+    fn select_candidate_unchecked(
+        &mut self,
+        slot_idx: usize,
+        cand_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(slot) = self.slots.get_mut(slot_idx) else {
+            return;
+        };
+        if cand_idx >= slot.category.candidates.len() {
             return;
         }
-
         slot.selected = Some(Selection {
             candidate: cand_idx,
             editor: None,
@@ -548,7 +629,7 @@ impl Studio {
         });
         let inspect_changed = slot.inspected != Some(cand_idx);
         slot.inspected = Some(cand_idx);
-        if inspect_changed {
+        if slot_idx == self.active && inspect_changed {
             self.view_mode = ViewMode::Sections;
             self.reset_default_folds(cx);
         }
@@ -556,30 +637,70 @@ impl Studio {
         cx.notify();
     }
 
-    fn clear_active_selection(&mut self, cx: &mut Context<Self>) {
-        let Some(slot) = self.slots.get_mut(self.active) else {
+    fn clear_selection_unchecked(&mut self, slot_idx: usize, cx: &mut Context<Self>) {
+        let Some(slot) = self.slots.get_mut(slot_idx) else {
             return;
         };
-        if slot.selected.as_ref().is_some_and(|s| s.modified)
-            && !confirm("取消选用将放弃该模块未导出的编辑，是否继续？")
-        {
-            return;
-        }
         slot.selected = None;
-        self.view_mode = ViewMode::Sections;
+        if slot_idx == self.active && self.view_mode == ViewMode::RawEdit {
+            self.view_mode = ViewMode::Sections;
+        }
         self.status.clear();
         cx.notify();
+    }
+
+    fn clear_active_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.active;
+        let is_modified = self
+            .slots
+            .get(active)
+            .and_then(|s| s.selected.as_ref())
+            .is_some_and(|s| s.modified);
+        if is_modified {
+            self.confirm_async(
+                "取消选用将放弃该模块未保存的修改，是否继续？",
+                Some("如需保留本次修改，可先按 Ctrl+S 导出 robot.ini。"),
+                "放弃并取消选用",
+                window,
+                cx,
+                move |this, _, cx| {
+                    this.clear_selection_unchecked(active, cx);
+                },
+            );
+        } else {
+            self.clear_selection_unchecked(active, cx);
+        }
     }
 
     fn apply_source_to_all(
         &mut self,
         source_path: PathBuf,
         source_name: String,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.can_discard() {
-            return;
+        if self.has_modifications() {
+            self.confirm_async(
+                "套用全模块将放弃当前未保存的修改，是否继续？",
+                Some("如需保留本次修改，可先按 Ctrl+S 导出 robot.ini。"),
+                "放弃并套用",
+                window,
+                cx,
+                move |this, _, cx| {
+                    this.apply_source_to_all_unchecked(source_path, source_name, cx);
+                },
+            );
+        } else {
+            self.apply_source_to_all_unchecked(source_path, source_name, cx);
         }
+    }
+
+    fn apply_source_to_all_unchecked(
+        &mut self,
+        source_path: PathBuf,
+        source_name: String,
+        cx: &mut Context<Self>,
+    ) {
         let mut applied = 0usize;
         for slot in &mut self.slots {
             if let Some(pos) = slot
@@ -609,12 +730,47 @@ impl Studio {
 
     fn enter_raw_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let active = self.active;
-        let Some(slot) = self.slots.get_mut(active) else {
+        let Some(slot) = self.slots.get(active) else {
             return;
         };
         let Some(cand_idx) = slot.inspected else {
             return;
         };
+        let same_selected = slot
+            .selected
+            .as_ref()
+            .is_some_and(|s| s.candidate == cand_idx);
+        let is_modified = slot.selected.as_ref().is_some_and(|s| s.modified);
+
+        if !same_selected && is_modified {
+            self.confirm_async(
+                "编辑当前来源将替换该模块未保存的修改，是否继续？",
+                Some("如需保留此前修改，可先按 Ctrl+S 导出 robot.ini。"),
+                "替换并编辑",
+                window,
+                cx,
+                move |this, window, cx| {
+                    this.enter_raw_edit_unchecked(active, cand_idx, window, cx);
+                },
+            );
+        } else {
+            self.enter_raw_edit_unchecked(active, cand_idx, window, cx);
+        }
+    }
+
+    fn enter_raw_edit_unchecked(
+        &mut self,
+        slot_idx: usize,
+        cand_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(slot) = self.slots.get_mut(slot_idx) else {
+            return;
+        };
+        if cand_idx >= slot.category.candidates.len() {
+            return;
+        }
         let module_id = slot.category.id.clone();
 
         let same_selected = slot
@@ -622,11 +778,6 @@ impl Studio {
             .as_ref()
             .is_some_and(|s| s.candidate == cand_idx);
         if !same_selected {
-            if slot.selected.as_ref().is_some_and(|s| s.modified)
-                && !confirm("编辑当前来源会替换该模块已修改的配置，是否继续？")
-            {
-                return;
-            }
             slot.selected = Some(Selection {
                 candidate: cand_idx,
                 editor: None,
@@ -659,6 +810,7 @@ impl Studio {
             }
         }
 
+        self.active = slot_idx;
         self.view_mode = ViewMode::RawEdit;
         cx.notify();
     }
@@ -722,14 +874,29 @@ impl Studio {
         }
     }
 
+    fn quick_save(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = self.combined(cx) else {
+            self.status = "请先选用至少一个模块后再保存".into();
+            cx.notify();
+            return;
+        };
+        if let Some(path) = self.last_export_path.clone() {
+            self.write_export(path, text, cx);
+        } else {
+            self.export(cx);
+        }
+    }
+
     fn export(&mut self, cx: &mut Context<Self>) {
         let Some(text) = self.combined(cx) else {
             return;
         };
         let initial_dir = self
-            .root
-            .parent()
+            .last_export_path
+            .as_ref()
+            .and_then(|p| p.parent())
             .filter(|p| p.is_dir())
+            .or_else(|| self.root.parent().filter(|p| p.is_dir()))
             .map(Path::to_path_buf)
             .unwrap_or_else(|| self.root.clone());
         let receiver = cx.prompt_for_new_path(&initial_dir, Some("robot.ini"));
@@ -752,18 +919,20 @@ impl Studio {
                     .is_ok_and(|p| Some(p) == path.canonicalize().ok())
             })
         {
-            self.status = "不能覆盖扫描库中的源 INI 文件，请另选导出路径".into();
+            self.status = "不能覆盖扫描库中的源 INI 文件，请另选保存路径".into();
         } else {
-            match fs::write(&path, text) {
+            let bytes = config::to_linux_ini_bytes(&text);
+            match fs::write(&path, bytes) {
                 Ok(()) => {
                     for slot in &mut self.slots {
                         if let Some(sel) = &mut slot.selected {
                             sel.modified = false;
                         }
                     }
-                    self.status = format!("已导出到 {}", clean_display_path(&path));
+                    self.last_export_path = Some(path.clone());
+                    self.status = format!("已保存（UTF-8 · LF）→ {}", clean_display_path(&path));
                 }
-                Err(err) => self.status = format!("导出失败 · {err}"),
+                Err(err) => self.status = format!("保存失败 · {err}"),
             }
         }
         cx.notify();
@@ -1064,8 +1233,8 @@ impl Studio {
                             .child(icon(IconName::FolderOpen, 14.)),
                     )
                     .child("打开目录")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.pick_folder(cx);
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.pick_folder(window, cx);
                     })),
             )
             .child(
@@ -1163,8 +1332,8 @@ impl Studio {
                                 .text_color(rgb(MUTED))
                                 .hover(|s| s.bg(rgb(ROW_HOVER)).text_color(rgb(ACCENT)))
                                 .child("取消选用")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.clear_active_selection(cx);
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.clear_active_selection(window, cx);
                                 })),
                         )
                     }),
@@ -1234,9 +1403,9 @@ impl Studio {
                                                     .bg(rgb(PANEL_BG))
                                                     .hover(|s| s.border_color(rgb(ACCENT)))
                                             })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                            .on_click(cx.listener(move |this, _, window, cx| {
                                                 cx.stop_propagation();
-                                                this.toggle_select(i, cx);
+                                                this.toggle_select(i, window, cx);
                                             })),
                                     )
                                     .child(
@@ -1438,6 +1607,16 @@ impl Studio {
                     .when(is_modified, |h| {
                         h.child(
                             div()
+                                .px_2()
+                                .py(px(2.))
+                                .rounded_md()
+                                .bg(rgb(ACCENT_SOFT))
+                                .text_xs()
+                                .text_color(rgb(ACCENT_TEXT_SOFT))
+                                .child("未保存 · Ctrl+S"),
+                        )
+                        .child(
+                            div()
                                 .id("revert-btn")
                                 .cursor_pointer()
                                 .px_2()
@@ -1551,10 +1730,11 @@ impl Studio {
                                 .text_color(rgb(MUTED))
                                 .hover(|s| s.bg(rgb(ROW_HOVER)).text_color(rgb(INK)))
                                 .child("套用全模块")
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, window, cx| {
                                     this.apply_source_to_all(
                                         apply_path.clone(),
                                         apply_name.clone(),
+                                        window,
                                         cx,
                                     );
                                 })),
@@ -1586,8 +1766,8 @@ impl Studio {
                                     .hover(|s| s.bg(rgb(ACCENT_SOFT)))
                                     .child("选用此配置")
                             })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_select(cand_idx, cx);
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.toggle_select(cand_idx, window, cx);
                             })),
                     ),
             )
@@ -1743,8 +1923,8 @@ impl Studio {
                         .hover(|s| s.bg(rgb(ACCENT_HOVER)))
                         .child(icon(IconName::FolderOpen, 14.))
                         .child("选择配置目录")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.pick_folder(cx);
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.pick_folder(window, cx);
                         })),
                 ),
             )
@@ -1967,15 +2147,41 @@ fn main() {
             window.set_window_title("Config Tool");
             let studio = cx.new(|_| Studio::default());
             let weak_close = studio.downgrade();
-            window.on_window_should_close(cx, move |_, cx| {
-                weak_close
-                    .upgrade()
-                    .is_none_or(|s| s.read(cx).can_discard())
+            window.on_window_should_close(cx, move |window, cx| {
+                let Some(studio) = weak_close.upgrade() else {
+                    return true;
+                };
+                if studio.read(cx).force_close || !studio.read(cx).has_modifications() {
+                    return true;
+                }
+                let rx = window.prompt(
+                    PromptLevel::Warning,
+                    "仍有未保存的修改，确定退出吗？",
+                    Some("退出后当前未导出的编辑将不会保留，源模板文件不受影响。"),
+                    &[PromptButton::ok("放弃并退出"), PromptButton::cancel("取消")],
+                    cx,
+                );
+                window
+                    .spawn(cx, async move |cx| {
+                        if rx.await == Ok(0) {
+                            let _ = cx.update(|window, cx| {
+                                studio.update(cx, |s, _| s.force_close = true);
+                                window.remove_window();
+                            });
+                        }
+                    })
+                    .detach();
+                false
             });
             let weak_keys = studio.downgrade();
             cx.intercept_keystrokes(move |ev, _, cx| {
                 let ks = &ev.keystroke;
                 if !ks.modifiers.control || ks.modifiers.alt {
+                    return;
+                }
+                if !ks.modifiers.shift && ks.key.eq_ignore_ascii_case("s") {
+                    let _ = weak_keys.update(cx, |this, cx| this.quick_save(cx));
+                    cx.stop_propagation();
                     return;
                 }
                 let action = match ks.key.as_str() {

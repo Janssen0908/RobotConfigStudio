@@ -196,6 +196,19 @@ pub fn normalize_linux_text(text: &str) -> String {
         .replace('\r', "\n")
 }
 
+/// Convert merged INI text into guaranteed Linux-ready raw bytes:
+/// UTF-8 without BOM, strictly `\n` (zero `\r` bytes), and a single trailing `\n`.
+pub fn to_linux_ini_bytes(text: &str) -> Vec<u8> {
+    let mut clean = normalize_linux_text(text);
+    while clean.ends_with('\n') {
+        clean.pop();
+    }
+    if !clean.is_empty() {
+        clean.push('\n');
+    }
+    clean.into_bytes()
+}
+
 /// Parse an INI document purely by `[Section]` headers, preserving comments and lines as Linux LF.
 pub fn parse_sections(text: &str) -> Vec<IniSection> {
     let cleaned = normalize_linux_text(text);
@@ -564,6 +577,29 @@ mod tests {
             merged,
             "[R.BASIC]\n; 中文注释\nName=Luna\n[R.A0.BASIC]\nDof=7\n[R.H.BASIC]\nDof=2\n[R.A0.CTRL]\nA=1\n[R.H.L0.BASIC]\nVel=180\n[R.V.BASIC]\nValid=1\n[R.V.MECH]\nM=90\n"
         );
+    }
+
+    #[test]
+    fn exported_disk_file_has_zero_cr_no_bom_and_lf_only() -> io::Result<()> {
+        let dirty = "\u{feff}[R.BASIC]\r\nName=Luna\r\n[R.H.BASIC]\rDof=2\r\n\r\n";
+        let bytes = to_linux_ini_bytes(dirty);
+        let out_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("lf-verify-{}.ini", std::process::id()));
+        fs::write(&out_path, &bytes)?;
+        let disk_bytes = fs::read(&out_path)?;
+        let _ = fs::remove_file(&out_path);
+
+        assert!(!disk_bytes.starts_with(&[0xEF, 0xBB, 0xBF]));
+        assert!(!disk_bytes.contains(&b'\r'));
+        assert!(disk_bytes.contains(&b'\n'));
+        assert!(disk_bytes.ends_with(b"\n"));
+        assert!(!disk_bytes.ends_with(b"\n\n"));
+        assert_eq!(
+            std::str::from_utf8(&disk_bytes).unwrap(),
+            "[R.BASIC]\nName=Luna\n[R.H.BASIC]\nDof=2\n"
+        );
+        Ok(())
     }
 
     #[test]
