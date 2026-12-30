@@ -304,7 +304,16 @@ fn is_template_ini(path: &Path) -> bool {
 }
 
 fn is_symlink_or_reparse(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+    fs::symlink_metadata(path).is_ok_and(|meta| {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+            meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        }
+        #[cfg(not(windows))]
+        meta.file_type().is_symlink()
+    })
 }
 
 fn collect_ini_files_guarded(
@@ -344,19 +353,6 @@ fn collect_ini_files_guarded(
     Ok(())
 }
 
-fn collect_direct_ini_files(dir: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut entries = fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>()?;
-    entries.sort_by_key(|e| e.file_name());
-    let mut out = Vec::new();
-    for entry in entries {
-        let path = entry.path();
-        if !is_symlink_or_reparse(&path) && is_template_ini(&path) {
-            out.push(path);
-        }
-    }
-    Ok(out)
-}
-
 /// True if `dir` itself looks like a modular library root (contains known module subfolders like `Robot/`).
 fn looks_like_modular_library(dir: &Path) -> bool {
     let Ok(rd) = fs::read_dir(dir) else {
@@ -387,8 +383,23 @@ fn looks_like_whole_machine_dir(files: &[PathBuf]) -> bool {
     })
 }
 
-fn build_canonical_set(paths: &[PathBuf]) -> HashSet<PathBuf> {
-    paths.iter().filter_map(|p| p.canonicalize().ok()).collect()
+/// A locked or temporarily missing file may still be a template. Resolve its parent
+/// so the overwrite guard works before the file can be opened again.
+pub fn template_path_key(path: &Path) -> io::Result<PathBuf> {
+    let resolved = path
+        .canonicalize()
+        .or_else(|err| match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) => Ok(parent.canonicalize()?.join(name)),
+            _ => Err(err),
+        })?;
+    #[cfg(windows)]
+    {
+        Ok(PathBuf::from(resolved.to_string_lossy().to_lowercase()))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(resolved)
+    }
 }
 
 /// Detect whether `root` is:
@@ -401,6 +412,7 @@ fn scan_modular_subdirs(root: &Path) -> io::Result<Option<Library>> {
 
     let mut subdirs: Vec<(String, PathBuf, Vec<PathBuf>)> = Vec::new();
     let mut nested_library_hints: Vec<String> = Vec::new();
+    let mut visited = HashSet::new();
 
     for entry in entries {
         let path = entry.path();
@@ -411,23 +423,21 @@ fn scan_modular_subdirs(root: &Path) -> io::Result<Option<Library>> {
         if name.starts_with('.') {
             continue;
         }
-        let direct_files = collect_direct_ini_files(&path)?;
         let is_known_module = known_module_meta(&name).is_some();
 
         if !is_known_module && looks_like_modular_library(&path) {
             nested_library_hints.push(name);
             continue;
         }
-        if !is_known_module
-            && !direct_files.is_empty()
-            && looks_like_whole_machine_dir(&direct_files)
-        {
+        let mut files = Vec::new();
+        collect_ini_files_guarded(&path, 1, &mut visited, &mut files)?;
+        if !is_known_module && looks_like_whole_machine_dir(&files) {
             nested_library_hints.push(name);
             continue;
         }
 
-        if !direct_files.is_empty() || is_known_module {
-            subdirs.push((name, path, direct_files));
+        if !files.is_empty() || is_known_module {
+            subdirs.push((name, path, files));
         }
     }
 
@@ -452,6 +462,7 @@ fn scan_modular_subdirs(root: &Path) -> io::Result<Option<Library>> {
     let mut source_files = Vec::new();
     let mut warnings = Vec::new();
     let mut modules = Vec::new();
+    let mut canonical_sources = HashSet::new();
 
     for (dir_name, dir_path, files) in subdirs {
         let (id, tag, subtitle, is_core) = known_module_meta(&dir_name).unwrap_or_else(|| {
@@ -464,6 +475,9 @@ fn scan_modular_subdirs(root: &Path) -> io::Result<Option<Library>> {
         });
         let mut candidates = Vec::new();
         for path in files {
+            if let Ok(key) = template_path_key(&path) {
+                canonical_sources.insert(key);
+            }
             let rel = path
                 .strip_prefix(&dir_path)
                 .unwrap_or(&path)
@@ -510,7 +524,6 @@ fn scan_modular_subdirs(root: &Path) -> io::Result<Option<Library>> {
     }
 
     modules.sort_by_key(|m| module_sort_key(&m.id));
-    let canonical_sources = build_canonical_set(&source_files);
     Ok(Some(Library {
         source_files,
         canonical_sources,
@@ -549,7 +562,11 @@ pub fn scan(root: &Path) -> io::Result<Library> {
     let mut source_files = Vec::new();
     let mut warnings = Vec::new();
 
+    let mut canonical_sources = HashSet::new();
     for path in raw_files {
+        if let Ok(key) = template_path_key(&path) {
+            canonical_sources.insert(key);
+        }
         let source_name = path
             .strip_prefix(root)
             .unwrap_or(&path)
@@ -617,7 +634,6 @@ pub fn scan(root: &Path) -> io::Result<Library> {
         ));
     }
 
-    let canonical_sources = build_canonical_set(&source_files);
     Ok(Library {
         source_files,
         canonical_sources,
@@ -765,6 +781,7 @@ mod tests {
         assert_eq!(robot.candidates.len(), 1);
         assert_eq!(robot.candidates[0].source_name, "valid.ini");
         assert_eq!(lib.warnings.len(), 3);
+        assert_eq!(lib.canonical_sources.len(), 4);
 
         fs::remove_dir_all(root)
     }
@@ -778,6 +795,9 @@ mod tests {
         fs::create_dir_all(root.join("Robot"))?;
         fs::create_dir_all(root.join("Head"))?;
         fs::create_dir_all(root.join("Gripper"))?;
+        fs::create_dir_all(root.join("Arm0/V3"))?;
+        fs::write(root.join("Arm0/V3/model.ini"), "[R.A0.BASIC]\nDof=7\n")?;
+        fs::write(root.join("Arm0/V3/robot.ini"), "[R.BASIC]\nName=Ignored\n")?;
         fs::write(
             root.join("Robot/Base.ini"),
             "[R.BASIC]\r\nName=Test\r\n[R.L.BASIC]\r\nDof=0\r\n",
@@ -796,6 +816,9 @@ mod tests {
         assert_eq!(robot.candidates[0].sections.len(), 2);
         assert_eq!(head.candidates[0].source_name, "无头.INI");
         assert_eq!(gripper.candidates[0].source_name, "Claw.ini");
+        let arm = lib.modules.iter().find(|m| m.id == "Arm0").unwrap();
+        assert_eq!(arm.candidates.len(), 1);
+        assert_eq!(arm.candidates[0].source_name, "V3/model.ini");
 
         fs::remove_dir_all(root)
     }
