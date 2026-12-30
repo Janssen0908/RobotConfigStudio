@@ -339,8 +339,11 @@ impl Studio {
                 self.view_mode = ViewMode::Sections;
                 self.preview = None;
                 self.reset_default_folds(cx);
-                self.status =
-                    format!("已扫描 {file_count} 份 INI，拆分为 {module_count} 个模块分类");
+                self.status = if lib.is_modular_dir {
+                    format!("已加载模块库：{module_count} 个模块目录，共 {file_count} 份部件配置")
+                } else {
+                    format!("已扫描 {file_count} 份 INI，拆分为 {module_count} 个模块分类")
+                };
             }
             Err(err) => {
                 MessageDialog::new()
@@ -1723,10 +1726,9 @@ impl Studio {
                     .child("打开配置目录"),
             )
             .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child("自动扫描目录下 .ini 模板并按模块拆分组装"),
+                div().text_xs().text_color(rgb(MUTED)).child(
+                    "打开按部件分目录组织的模块化配置库，自由组合并生成 Linux 兼容 robot.ini",
+                ),
             )
             .child(
                 row().pt_2().child(
@@ -1887,7 +1889,7 @@ impl Studio {
                                 })),
                         )
                     })
-                    .child("UTF-8"),
+                    .child("UTF-8 · LF"),
             )
     }
 }
